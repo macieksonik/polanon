@@ -12,14 +12,15 @@ and every occurrence of a known value is masked — not only the one a guard hap
 from __future__ import annotations
 
 import asyncio
+import re
 from bisect import bisect_right
 from collections.abc import Iterable
 from dataclasses import dataclass
 
 from polanon._canonical import canonical
 from polanon._detection import detect
-from polanon._inflection import CASE_NAMES, inflected
-from polanon._known_parts import known_parts, logins_of, person_parts
+from polanon._inflection import CASE_NAMES, case_of, inflected
+from polanon._known_parts import known_forms, known_parts, logins_of, person_parts
 from polanon._matching import (
     CASED_TOKEN_RE,
     TOKEN_RE,
@@ -27,8 +28,11 @@ from polanon._matching import (
     Ranges,
     base_token,
     folds,
+    form_matches,
     known_value_matches,
     place_known_values,
+    reading,
+    skeleton,
     token_keys,
     type_of,
     value_keys,
@@ -36,6 +40,7 @@ from polanon._matching import (
 from polanon._view import detection_view
 from polanon.allowlist import Allowlist
 from polanon.guards.base import Guard
+from polanon.guards.names_pl import capital_tells_a_name
 from polanon.judge.base import Judge, JudgeError, JudgeFinding
 from polanon.judge.parsing import MIN_FINDING_CHARS
 from polanon.policy import ENTITY_TYPES, token_for
@@ -185,7 +190,8 @@ def mask_known_values(text: str, mapping: dict[str, str]) -> str:
     whole word under the value's own token, because replayed text is never restored. Tokens
     already in the text are left alone, except where token-shaped text is no token: a placeholder
     somebody typed, which the mapping records as standing for itself, or one that is itself a value
-    the mapping hides, such as a password written as "<ADMIN_2024>".
+    the mapping hides, such as a password written as "<ADMIN_2024>". A word after a token's colon
+    that names no case, "<OSOBA_1:Kowalski>", is text as well.
 
     Args:
         text: previously masked text.
@@ -202,9 +208,10 @@ def mask_known_values(text: str, mapping: dict[str, str]) -> str:
     haystack = Haystack.of(text, detection_view(text))
     hidden = {value.strip() for value, _ in values}
     occupied = [
-        (match.start(), match.end())
+        part
         for match in CASED_TOKEN_RE.finditer(text)
         if mapping.get(base_token(match)) != base_token(match) and match[0] not in hidden
+        for part in _sheltered(match)
     ]
     parts: list[str] = []
     cursor = 0
@@ -217,7 +224,21 @@ def mask_known_values(text: str, mapping: dict[str, str]) -> str:
 
 
 def _token_ranges(text: str) -> list[tuple[int, int]]:
-    return [(m.start(), m.end()) for m in CASED_TOKEN_RE.finditer(text)]
+    return [part for match in CASED_TOKEN_RE.finditer(text) for part in _sheltered(match)]
+
+
+def _sheltered(match: re.Match[str]) -> list[tuple[int, int]]:
+    """Return the parts of a token in a text that are token, not text: all of it, or its frame.
+
+    After a token's colon a model writes a case, "<OSOBA_1:celownik>", and the whole token is
+    masked text. Text typed or replayed may hold any word there, though, and "<OSOBA_1:Kowalski>"
+    sheltered whole sent the surname in the clear past the masking and the last check alike. A
+    word that names no case is read as text: only "<OSOBA_1:" and ">" are left alone.
+    """
+    case = match["case"]
+    if case is None or case_of(case) is not None:
+        return [match.span()]
+    return [(match.start(), match.start("case")), (match.end("case"), match.end())]
 
 
 def _masked_already(text: str, mapping: dict[str, str]) -> list[tuple[int, int]]:
@@ -228,14 +249,16 @@ def _masked_already(text: str, mapping: dict[str, str]) -> list[tuple[int, int]]
     model that took "OSOBA_8" for a place sent "<<MIEJSCE_1>>", which restores to nobody. A
     placeholder the caller typed stands for itself and shelters nothing, and neither does
     token-shaped text the mapping hides as a value, such as a password written "<ADMIN_2024>".
-    A token with a case, "<OSOBA_8:dopełniacz>", is masked text as its token is.
+    A token with a case, "<OSOBA_8:dopełniacz>", is masked text as its token is; a word after the
+    colon that names no case is text (see :func:`_sheltered`).
     """
     hidden = {value.strip() for token, value in mapping.items() if value != token}
     tokens = ((match, base_token(match)) for match in CASED_TOKEN_RE.finditer(text))
     return [
-        match.span()
+        part
         for match, token in tokens
         if mapping.get(token, token) != token and match[0] not in hidden
+        for part in _sheltered(match)
     ]
 
 
@@ -400,14 +423,24 @@ _TRUSTED_SCORE = 0.9
 
 
 def _remember(
-    known: dict[tuple[str, bool], tuple[str, str]], value: str, entity_type: str, *, trusted: bool
+    known: dict[tuple[str, bool], tuple[str, str]],
+    forms: dict[str, str],
+    value: str,
+    entity_type: str,
+    *,
+    trusted: bool,
 ) -> None:
-    """Add a value to the known values, with the parts of it that identify on their own."""
+    """Add a value to the known values, with the parts of it that identify on their own.
+
+    The forms of a person's surname go to `forms`, read as :func:`skeleton` reads them.
+    """
     known.setdefault((value.strip(), folds(entity_type)), (value, entity_type))
     for part in known_parts(value, entity_type, trusted=trusted):
         known.setdefault((part, folds(entity_type)), (part, entity_type))
     for part in person_parts(value, entity_type):
         known.setdefault((part, folds("PERSON")), (part, "PERSON"))
+    for form in known_forms(value, entity_type, trusted=trusted):
+        forms.setdefault(skeleton(form), entity_type)
 
 
 def _mask_stage1(
@@ -431,7 +464,9 @@ def _mask_stage1(
     detections are, so no letter of either reaches the model.
 
     The parts of a value that point to the same thing on their own are known values too: the
-    surname of a person, the handle in a link to a profile. See :mod:`polanon._known_parts`.
+    surname of a person, the handle in a link to a profile. The forms of a surname, its cases the
+    stem gives, are masked as whole words where a capital tells a name. See
+    :mod:`polanon._known_parts`.
 
     A token the mapping already holds is left whole: neither a detection nor a known value cuts
     into it, and a detection that runs past it keeps what lies outside.
@@ -447,13 +482,15 @@ def _mask_stage1(
     )
 
     known: dict[tuple[str, bool], tuple[str, str]] = {}
+    forms: dict[str, str] = {}
     for token, value in existing_mapping.items():
         entity_type = type_of(token)
         if entity_type is not None and value != token:
-            _remember(known, value, entity_type, trusted=False)
+            _remember(known, forms, value, entity_type, trusted=False)
     for span in merged:
         value = text[span.start : span.end]
-        _remember(known, value, span.entity_type, trusted=span.score >= _TRUSTED_SCORE)
+        trusted = span.score >= _TRUSTED_SCORE
+        _remember(known, forms, value, span.entity_type, trusted=trusted)
     for login in logins_of(text, known.values()):
         known.setdefault((login, folds("PERSON")), (login, "PERSON"))
     occupied = [(span.start, span.end) for span in merged] + tokens
@@ -467,6 +504,10 @@ def _mask_stage1(
     occurrences = matches + [
         found for found in placement.crossing if not held.overlaps(found[0], found[1])
     ]
+    for value, _ in known.values():
+        forms.pop(skeleton(reading(value)), None)  # a known value is masked as one
+    taken = occupied + [(start, end) for start, end, _ in occurrences]
+    occurrences += form_matches(haystack, forms, taken, capital_tells_a_name)
     spans = merge_spans(
         kept + [Span(start, end, kind, 0.9, "known_value") for start, end, kind in occurrences],
         text,

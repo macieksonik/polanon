@@ -14,7 +14,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
-from polanon._matching import type_of
+from polanon._matching import CASED_TOKEN_RE, type_of
 from polanon.guards.denylist import DenylistGuard
 from polanon.output_sweep import SweepReport
 from polanon.stream_restore import StreamRestorer, restored, tokens_written
@@ -134,6 +134,7 @@ class MaskedTurn:
         known: Iterable[str] = (),
         mapping: Mapping[str, str] | None = None,
         unknown_blocks: UnknownBlocks = "raise",
+        plain_input: bool = False,
     ) -> None:
         """Start a turn.
 
@@ -148,6 +149,16 @@ class MaskedTurn:
             unknown_blocks: what :meth:`mask_messages` does with a block it cannot mask:
                 ``"raise"`` refuses, ``"drop"`` leaves the block out, ``"keep"`` sends it as it
                 is, unmasked: an image, a document and whatever text they carry.
+            plain_input: every text the turn masks is plain, as somebody wrote it or a record
+                holds it, and none is text a turn masked: an application that keeps a
+                conversation with its real values, the model's answers restored, and starts a turn
+                per request. Token-shaped text in it, from an earlier request, a note or what the
+                user typed, is then written in square brackets, ``[OSOBA_1]`` or
+                ``[OSOBA_1:celownik]``, and reaches the model and comes back so. By default it is
+                the turn's own masked text wherever the mapping holds its token, as in a model's
+                answer sent back with the next call: a ``<FIRMA_1>`` left from an earlier request
+                and coming after this turn gave ``<FIRMA_1>`` to a company is restored as that
+                company. Leave it off when the model's own messages are sent back masked.
 
         Raises:
             TypeError: when `known` is a single string, which would be read letter by letter.
@@ -169,6 +180,7 @@ class MaskedTurn:
         self._anonymizer = _with_known_values(anonymizer, terms) if terms else anonymizer
         self._mapping: dict[str, str] = dict(mapping or {})
         self._unknown_blocks = unknown_blocks
+        self._plain_input = plain_input
 
     @property
     def mapping(self) -> dict[str, str]:
@@ -186,6 +198,8 @@ class MaskedTurn:
             raise TypeError(f"mask takes a str, not {type(text).__name__}: use mask_data")
         if not text:
             return text
+        if self._plain_input:
+            text = _defused(text)
         try:
             result = self._anonymizer.anonymize_sync(text, self._mapping)
         except MaskingUnavailableError:
@@ -248,29 +262,45 @@ class MaskedTurn:
     def _size(self) -> int:
         return len(self._mapping)
 
-    def restore(self, text: str) -> str:
+    def restore(self, text: str, *, as_held: bool = False) -> str:
         """Put the original values back in place of the turn's tokens; unknown tokens stay.
 
         A person's token with a case after a colon, as the Polish note asks for, comes back
         declined: ``<OSOBA_1:wołacz>`` is "Janie Kowalski" where the text said "Jana Kowalskiego".
         A name the rules cannot decline for sure comes back as written, and so does any other
         value; the case is dropped.
-        """
-        return restored(text, self._mapping)
 
-    def restore_data(self, value: Any) -> Any:
+        Args:
+            text: an answer, or any text with the turn's tokens.
+            as_held: give every value as it was masked, the case dropped, as
+                :meth:`restore_data` describes.
+        """
+        return restored(text, self._mapping, as_held=as_held)
+
+    def restore_data(self, value: Any, *, as_held: bool = False) -> Any:
         """Restore every string inside a JSON-like value, such as the arguments of a tool call.
 
         Keys and values that are not strings are left as they are, and so is the value itself.
+
+        Args:
+            value: the value to restore; it is not modified.
+            as_held: give every value as it was masked, and drop a case the model added. A tool
+                that looks a name up in the records it was masked from needs it written as those
+                records hold it: ``<OSOBA_1:dopełniacz>`` is then "Jan Kowalski" when the records
+                said "Jan Kowalski", not "Jana Kowalskiego". A value first written in a message,
+                not in the records, is held in that message's case: after "Umów mnie z Janem
+                Kowalskim" it is "Janem Kowalskim". For such a value leave `as_held` off: the
+                Polish note asks for ``<OSOBA_1:mianownik>`` in tool arguments, which the
+                default restores as "Jan Kowalski".
         """
         if isinstance(value, str):
-            return self.restore(value)
+            return self.restore(value, as_held=as_held)
         if isinstance(value, Mapping):
-            return {key: self.restore_data(item) for key, item in value.items()}
+            return {key: self.restore_data(item, as_held=as_held) for key, item in value.items()}
         if isinstance(value, list):
-            return [self.restore_data(item) for item in value]
+            return [self.restore_data(item, as_held=as_held) for item in value]
         if isinstance(value, tuple):
-            return tuple(self.restore_data(item) for item in value)
+            return tuple(self.restore_data(item, as_held=as_held) for item in value)
         return value
 
     def stream_restorer(self) -> StreamRestorer:
@@ -477,6 +507,11 @@ def _with_known_values(anonymizer: Anonymizer, terms: list[str]) -> Anonymizer:
         allowlist=anonymizer.allowlist,
         pseudonyms=anonymizer.pseudonyms,
     )
+
+
+def _defused(text: str) -> str:
+    """Write every token-shaped text in square brackets, ``[OSOBA_1]``: no turn reads it as one."""
+    return CASED_TOKEN_RE.sub(lambda match: f"[{match[0][1:-1]}]", text)
 
 
 def _failure(exc: Exception, what: str = "the text") -> str:

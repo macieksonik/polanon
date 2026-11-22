@@ -51,6 +51,7 @@ from polanon.index import (
 )
 from polanon.judge.base import Judge, JudgeError, JudgeFinding
 from polanon.judge.mock import MockJudge
+from polanon.leaks import leaked_tokens
 from polanon.output_sweep import SweepReport, sweep
 from polanon.pipeline import _anonymize_stage1, anonymize, mask_known_values
 from polanon.policy import (
@@ -107,6 +108,7 @@ __all__ = [
     "StreamRestorer",
     "SweepReport",
     "default_guards",
+    "leaked_tokens",
     "mask_known_values",
     "merge_spans",
     "ner_available",
@@ -117,7 +119,7 @@ __all__ = [
     "tokens_in",
 ]
 
-__version__ = "0.4.1"
+__version__ = "0.4.3"
 
 #: The entity types an Anonymizer masks unless told otherwise: every built-in type except DATE.
 #: A date rarely identifies anyone on its own, and masking every deadline and invoice date leaves
@@ -444,6 +446,7 @@ class Anonymizer:
         known: Iterable[str] = (),
         mapping: dict[str, str] | None = None,
         unknown_blocks: UnknownBlocks = "raise",
+        plain_input: bool = False,
     ) -> MaskedTurn:
         """Start masking one call to a model: its history, question and tool results.
 
@@ -452,6 +455,14 @@ class Anonymizer:
         Args:
             known: values already known to be sensitive, masked wherever they appear.
             mapping: token -> original value from earlier turns of the same conversation.
-            unknown_blocks: ``"raise"`` or ``"drop"`` a message block that cannot be masked.
+            unknown_blocks: ``"raise"``, ``"drop"`` or ``"keep"`` a block that cannot be masked.
+            plain_input: no text the turn masks was masked before, so token-shaped text in it
+                is written in square brackets, ``[OSOBA_1]``, and never read as a token.
         """
-        return MaskedTurn(self, known=known, mapping=mapping, unknown_blocks=unknown_blocks)
+        return MaskedTurn(
+            self,
+            known=known,
+            mapping=mapping,
+            unknown_blocks=unknown_blocks,
+            plain_input=plain_input,
+        )
