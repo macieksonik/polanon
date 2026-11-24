@@ -471,8 +471,9 @@ _ROMAN = re.compile(r"[IVXLCDM]+")
 #: What ends a field in a form or a list: a comma, a semicolon or the end of the line.
 _FIELD_END = re.compile(r"[ \t\u00a0]*(?:[,;]|\r?\n|$)")
 
-#: A field label's colon, and the words before a colon that open an e-mail subject instead.
-_LABEL_GAP = re.compile(r":[ \t\u00a0]*")
+#: A field label's colon, then spaces or a line break. A break written out as "\n" is a
+#: line break in the detection view, so the label ("Notatka:") stays a label there too.
+_LABEL_GAP = re.compile(r":[ \t\u00a0\r\n]*")
 _SUBJECT_PREFIXES = frozenset(_words("dotyczy fw fwd odp pd re temat"))
 
 #: Space-based dates retain their original rules: "15 Jan 2024", "Jan 15, 2024".
