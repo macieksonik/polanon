@@ -7,6 +7,7 @@ import pytest
 
 pytest.importorskip("httpx")
 
+from polanon import DEFAULT_ENABLED
 from polanon.gateway.__main__ import BAD_SETTING, main
 
 UPSTREAM = ["--upstream", "https://provider.test/v1", "--rules-only"]
@@ -200,6 +201,109 @@ def test_the_mapping_goes_back_to_clients_only_when_the_operator_says_so(capsys)
     assert "clients may ask for each call's mapping" in capsys.readouterr().err
 
 
+def test_browsers_may_call_only_from_the_origins_the_operator_names(capsys):
+    status, served = run(UPSTREAM)
+    assert status == 0
+    assert served.app._config.cors_origins == ()
+    assert "browsers" not in capsys.readouterr().err
+    argv = [
+        *UPSTREAM,
+        "--cors-origin",
+        "app://obsidian.md",
+        "--cors-origin",
+        "http://localhost:3000/",
+    ]
+    status, served = run(argv)
+    assert status == 0
+    assert served.app._config.cors_origins == ("app://obsidian.md", "http://localhost:3000")
+    banner = capsys.readouterr().err
+    assert "browsers may call it from app://obsidian.md, http://localhost:3000" in banner
+
+
+EXTENSION = "chrome-extension://abcdefghijklmnopabcdefghijklmnop"
+TOKEN = "t0ken-for-the-tests_only"
+
+
+def test_without_an_upstream_the_gateway_serves_extensions_only_and_says_who_may_call(capsys):
+    status, served = run(["--rules-only", "--cors-origin", EXTENSION])
+    assert status == 0
+    assert served.calls[0][1:] == ("127.0.0.1", 8787)
+    config = served.app._config
+    assert config.upstream is None
+    assert config.cors_origins == (EXTENSION,)
+    assert served.app._client is None
+    banner = capsys.readouterr().err
+    assert "http://127.0.0.1:8787 for extensions, without a provider" in banner
+    assert "/polanon/mask and /polanon/restore" in banner
+    assert "no token: any program on this machine may call it" in banner
+    assert f"browsers may call it from {EXTENSION}" in banner
+
+
+def test_the_extension_token_comes_from_the_environment_and_is_never_printed(capsys):
+    status, served = run(["--rules-only", "--token"], {"POLANON_EXTENSION_TOKEN": TOKEN})
+    assert status == 0
+    assert served.app._config.extension_token == TOKEN
+    assert TOKEN not in repr(served.app._config)
+    output = capsys.readouterr()
+    assert TOKEN not in output.err + output.out
+    assert "the extension sends its token" in output.err
+
+
+def test_token_without_the_variable_that_holds_it_is_refused(capsys):
+    """Asked for the token, the gateway never starts without one, as an empty variable would."""
+    for environ in ({}, {"POLANON_EXTENSION_TOKEN": ""}):
+        status, served = run(["--rules-only", "--token"], environ)
+        assert status == BAD_SETTING
+        assert served.calls == []
+        assert "POLANON_EXTENSION_TOKEN" in capsys.readouterr().err
+
+
+def test_the_variable_alone_turns_the_token_on_with_an_upstream_too(capsys):
+    status, served = run(UPSTREAM, {"POLANON_EXTENSION_TOKEN": TOKEN})
+    assert status == 0
+    assert served.app._config.extension_token == TOKEN
+    banner = capsys.readouterr().err
+    assert "http://127.0.0.1:8787/v1 -> https://provider.test/v1" in banner
+    assert "extensions send their token" in banner
+    assert TOKEN not in banner
+
+
+def test_a_token_no_client_could_send_is_refused_without_quoting_it(capsys):
+    status, served = run(["--rules-only", "--token"], {"POLANON_EXTENSION_TOKEN": "has a space"})
+    assert status == BAD_SETTING
+    assert served.calls == []
+    err = capsys.readouterr().err
+    assert "bearer token" in err
+    assert "has a space" not in err
+
+
+def test_beyond_this_machine_a_gateway_without_an_upstream_needs_the_token_or_the_key(capsys):
+    """Nothing can be sent through it, so its token keeps its one API from whoever reaches it;
+    with an upstream only the gateway key keeps the provider's endpoints."""
+    network = ["--host", "0.0.0.0"]  # noqa: S104
+    status, served = run(["--rules-only", *network])
+    assert status == BAD_SETTING
+    assert served.calls == []
+    assert "POLANON_EXTENSION_TOKEN" in capsys.readouterr().err
+    status, served = run(["--rules-only", *network], {"POLANON_EXTENSION_TOKEN": TOKEN})
+    assert status == 0
+    status, served = run(["--rules-only", *network], {"POLANON_GATEWAY_KEY": "local-secret"})
+    assert status == 0
+    assert "the extension sends the gateway key" in capsys.readouterr().err
+    status, served = run([*UPSTREAM, *network], {"POLANON_EXTENSION_TOKEN": TOKEN})
+    assert status == BAD_SETTING
+    assert served.calls == []
+    assert "POLANON_GATEWAY_KEY" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("origin", ["*", "null", "obsidian.md"])
+def test_an_origin_any_page_could_call_from_or_that_is_not_one_is_refused(origin, capsys):
+    status, served = run([*UPSTREAM, "--cors-origin", origin])
+    assert status == BAD_SETTING
+    assert served.calls == []
+    assert "app://obsidian.md" in capsys.readouterr().err
+
+
 def test_one_call_is_masked_at_a_time_in_the_gateway_s_own_process_by_default(capsys):
     status, served = run(UPSTREAM)
     assert status == 0
@@ -246,6 +350,93 @@ def test_workers_that_would_read_another_key_than_the_gateway_s_are_refused(
     monkeypatch.delenv("POLANON_KEY", raising=False)
     status, served = run([*UPSTREAM, "--workers", "2"])
     assert status == 0
+
+
+def test_the_names_of_courts_and_offices_are_readable_by_default_and_the_banner_says_so(capsys):
+    status, served = run(UPSTREAM)
+    assert status == 0
+    assert served.app._anonymizer.institutions == "readable"
+    assert served.app._anonymizer.enabled == DEFAULT_ENABLED
+    banner = capsys.readouterr().err
+    said = "masking with rules alone; names of courts and offices readable, their towns masked;"
+    assert said in banner
+    assert "left unmasked" not in banner
+
+
+@pytest.mark.parametrize(
+    ("value", "said"),
+    [
+        ("readable", "names of courts and offices readable, their towns masked"),
+        ("readable_with_town", "names of courts and offices readable, their towns too"),
+        ("masked", "names of courts and offices masked"),
+    ],
+)
+def test_institutions_reaches_the_anonymizer_and_the_banner(value, said, capsys):
+    status, served = run([*UPSTREAM, "--institutions", value])
+    assert status == 0
+    assert served.app._anonymizer.institutions == value
+    assert f"; {said}; the client's key is passed on" in capsys.readouterr().err
+
+
+def test_an_institutions_value_that_is_none_of_the_three_is_refused(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        run([*UPSTREAM, "--institutions", "keep"])
+    assert exit_info.value.code == BAD_SETTING
+    assert "readable_with_town" in capsys.readouterr().err
+
+
+def test_skip_takes_types_away_from_the_default_and_the_banner_names_them(capsys):
+    """A type is named as a type or as its tokens' label, in any case; DATE, off by default,
+    stays off, and every other type stays on."""
+    argv = [*UPSTREAM, "--skip", "gps", "--skip", "LAND_REGISTER", "--skip", "KW", "--skip", "DATE"]
+    status, served = run(argv)
+    assert status == 0
+    assert served.app._anonymizer.enabled == DEFAULT_ENABLED - {"COORDINATES", "LAND_REGISTER"}
+    banner = capsys.readouterr().err
+    assert (
+        "names of courts and offices readable, their towns masked; DATE, LAND_REGISTER and "
+        "COORDINATES left unmasked; the client's key is passed on"
+    ) in banner
+
+
+def test_without_an_upstream_the_banner_says_what_is_masked_too(capsys):
+    argv = ["--rules-only", "--institutions", "readable_with_town", "--skip", "Coordinates"]
+    status, served = run(argv)
+    assert status == 0
+    assert served.app._anonymizer.institutions == "readable_with_town"
+    assert "COORDINATES" not in served.app._anonymizer.enabled
+    assert (
+        "masking with rules alone; names of courts and offices readable, their towns too; "
+        "COORDINATES left unmasked; no token"
+    ) in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("name", ["GSP", "PERSONS", "<GPS_1>"])
+def test_a_type_to_skip_that_is_none_is_refused_with_every_name_that_is(name, capsys):
+    """Refused before the gateway starts: a gateway that masks other types than it was told to is
+    one its operator does not see."""
+    with pytest.raises(SystemExit) as exit_info:
+        run([*UPSTREAM, "--skip", name])
+    assert exit_info.value.code == BAD_SETTING
+    refusal = capsys.readouterr().err
+    assert f"{name!r} is no entity type" in refusal
+    assert "COORDINATES (GPS)" in refusal
+    assert "LAND_REGISTER (KW)" in refusal
+
+
+def test_workers_build_their_anonymizers_with_the_same_choice_of_what_to_mask(capsys, monkeypatch):
+    """What is pickled to reach a worker holds the options, and the worker builds from them."""
+    monkeypatch.delenv("POLANON_KEY", raising=False)
+    argv = [*UPSTREAM, "--workers", "2", "--institutions", "masked", "--skip", "GPS"]
+    status, served = run(argv)
+    assert status == 0
+    built = pickle.loads(pickle.dumps(served.app._pool._build))()  # noqa: S301 - built here
+    assert built.institutions == "masked"
+    assert built.enabled == DEFAULT_ENABLED - {"COORDINATES"}
+    assert (
+        "masking in 2 processes with rules alone; names of courts and offices masked; "
+        "COORDINATES left unmasked"
+    ) in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("count", ["0", "-1"])

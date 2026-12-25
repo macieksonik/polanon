@@ -11,9 +11,10 @@ for the Responses API, :func:`~polanon.gateway.payloads.mask_responses_request`,
     occurrences of a marked value in the masked request, read string by string, JSON in a string
     included. Every one of them would reach the model.
 ``for nothing``
-    tokens whose value is no marked value, nor part of one, nor holds one, and how many times the
-    masked request uses them. Each of them hides a word the model needed to read, "Uncheck" of a
-    button or "Max" of a chip, and the more often it stands, the worse the model's answer.
+    tokens whose value is no marked value, nor part of one, nor holds one that must be masked,
+    and how many times the masked request uses them. Each of them hides a word the model needed
+    to read, "Uncheck" of a button, "Max" of a chip or the court a letter goes to, and the more
+    often it stands, the worse the model's answer.
 ``restored``
     the model's answer of :data:`agent_corpus.ANSWERS`, written with the call's tokens, some with
     a case after them, put back three ways: :meth:`polanon.MaskedTurn.restore` and
@@ -28,6 +29,7 @@ Usage:
     python benchmarks/run_agent.py --ner        # also load the Polish spaCy model
     python benchmarks/run_agent.py --ner --show 20   # list the values masked for nothing
     python benchmarks/run_agent.py --ner --paranoid  # the spaCy guard in mode="paranoid"
+    python benchmarks/run_agent.py --ner --institutions masked   # courts and offices masked too
 """
 
 from __future__ import annotations
@@ -54,7 +56,8 @@ from polanon.gateway.payloads import (
     restore_responses_response,
 )
 from polanon.guards.names_pl import fold
-from polanon.policy import CASED_TOKEN_PATTERN, Mode
+from polanon.institutions import INSTITUTION_MODES, Institutions
+from polanon.policy import CASED_TOKEN_PATTERN, TOKEN_PATTERN, Mode
 
 #: ``{{value}}`` or ``{{value|case=form}}`` in an answer.
 PLACEHOLDER = re.compile(r"\{\{([^{}|]+)(?:\|([^{}=]+)=([^{}]+))?\}\}")
@@ -143,9 +146,17 @@ def occurrences(texts: list[str], values: list[str]) -> Counter[str]:
 
 
 def _related(value: str, marked: list[Marked]) -> bool:
-    """Return whether a masked value is a marked one, a part of one, or holds one."""
+    """Return whether a masked value is a marked one or a part of one, or holds a required one.
+
+    A value that may be masked or not excuses a token over itself, never one over the words
+    around it: "Sąd Rejonowy w Wejherowie" made one token hides the court for the sake of a town
+    that could have gone out as written.
+    """
     key = fold(value.lower())
-    return any(key in fold(m.value.lower()) or fold(m.value.lower()) in key for m in marked)
+    return any(
+        key in fold(m.value.lower()) or (m.required and fold(m.value.lower()) in key)
+        for m in marked
+    )
 
 
 def _forms(template: str, tokens: dict[str, str]) -> tuple[str, str, str]:
@@ -168,10 +179,15 @@ def _with_cases(mapping: dict[str, str], templates: list[str]) -> dict[str, str]
     """Value -> the token the masked text gave it, a person's with a case included.
 
     A form of a person in another case is no value of the mapping: it went out as the token of
-    the form kept, with its case, ``<OSOBA_1:celownik>``, and the model copies that.
+    the form kept, with its case, ``<OSOBA_1:celownik>``, and the model copies that. A surname
+    written alone is a value of the mapping, under its person's token with "nazwisko" after it.
     """
     tokens = {value: token for token, value in mapping.items() if value != token}
-    people = [(token, kept) for token, kept in mapping.items() if token.startswith("<OSOBA_")]
+    people = [
+        (token, kept)
+        for token, kept in mapping.items()
+        if token.startswith("<OSOBA_") and re.fullmatch(TOKEN_PATTERN, token)
+    ]
     for template in templates:
         for match in PLACEHOLDER.finditer(template):
             value = match[1]
@@ -321,8 +337,11 @@ def score_call(
         score.leaked += count
         score.leaked_values[(types[value], value)] += count
     token = re.compile(CASED_TOKEN_PATTERN)
+    # A surname's token is a key of the mapping as written; any other counts as its token.
     used = Counter(
-        f"<{match['label']}_{match['n']}>" for text in texts for match in token.finditer(text)
+        match[0] if match["part"] else f"<{match['label']}_{match['n']}>"
+        for text in texts
+        for match in token.finditer(text)
     )
     for name, value in turn.mapping.items():
         if value == name:
@@ -343,12 +362,13 @@ def anonymizer_for(
     mode: Mode = "normal",
     ml_filter: bool = True,
     arbiter: bool = False,
+    institutions: Institutions = "readable",
 ) -> Anonymizer:
     """The guards the gateway masks with, and its list of well-known names."""
     guards = default_guards(
         with_ner=with_ner, spacy_model=spacy_model, mode=mode, ml_filter=ml_filter, arbiter=arbiter
     )
-    return Anonymizer(guards, allowlist=Allowlist(WELL_KNOWN_NAMES))
+    return Anonymizer(guards, allowlist=Allowlist(WELL_KNOWN_NAMES), institutions=institutions)
 
 
 def run(anonymizer: Anonymizer) -> dict[str, CallScore]:
@@ -461,6 +481,12 @@ def main() -> None:
     parser.add_argument(
         "--arbiter", action="store_true", help="md and FastPDN, the arbiter deciding (with --ner)"
     )
+    parser.add_argument(
+        "--institutions",
+        choices=INSTITUTION_MODES,
+        default="readable",
+        help="what the names of courts and offices become, as in Anonymizer(institutions=...)",
+    )
     args = parser.parse_args()
     mode: Mode = "paranoid" if args.paranoid else "normal"
     anonymizer = anonymizer_for(
@@ -469,6 +495,7 @@ def main() -> None:
         mode=mode,
         ml_filter=not args.no_ml_filter,
         arbiter=args.ner and args.arbiter,
+        institutions=args.institutions,
     )
     _report(run(anonymizer), markdown=args.markdown, show=args.show)
 

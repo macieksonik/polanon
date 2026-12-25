@@ -12,6 +12,8 @@ from polanon.guards.recognizers_pl import (
     is_valid_iban,
     is_valid_ipv4,
     is_valid_ipv6,
+    is_valid_ksef,
+    is_valid_land_register,
     is_valid_luhn,
     is_valid_nip,
     is_valid_pesel,
@@ -138,6 +140,48 @@ def test_an_address_is_found_in_linear_time_in_a_long_run_of_capitalised_words(w
     """Each word started a street that ran to the end of the run: 5,000 words took seconds."""
     started = time.perf_counter()
     RegexGuard().detect(f"{word} " * 5000, {"ADDRESS"})
+    assert time.perf_counter() - started < 1.0
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["1.1111, " * 20_000, "50°02'" * 20_000, "GK.6730." * 20_000, '"lat": 1.1111, "lng": ' * 5_000],
+)
+def test_coordinates_and_case_references_are_found_in_linear_time(text):
+    started = time.perf_counter()
+    RegexGuard().detect(text, {"COORDINATES", "CASE_REFERENCE"})
+    assert time.perf_counter() - started < 1.0
+
+
+@pytest.mark.parametrize(
+    "text", ["Km 1/" * 30_000, "1 Km 12/2" * 20_000, "w sprawie egzekucyjnej nr " * 8_000]
+)
+def test_a_bailiffs_case_number_is_found_in_linear_time(text):
+    started = time.perf_counter()
+    RegexGuard().detect(text, {"CASE_NUMBER"})
+    assert time.perf_counter() - started < 1.0
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "na działce ewidencyjnej " * 20_000,
+        "działek " + "ewidencyjnych " * 20_000,
+        "numer działek 1/" * 20_000,
+        "działka " + "niezabudowana ew. " * 20_000,
+        "działka oznaczona w ewidencji gruntów " * 10_000,
+        "dz. ew. nr ew. " * 20_000,
+        "numer ewidencyjny działki " * 20_000,
+        "działka" + " " * 100_000 + "nr",
+        "działki 12/3" + ", 12/4" * 30_000,
+        "działki nr 101" + ", nr 102" * 30_000,
+        "działka nr 123/4, 250" + " 000" * 40_000,
+        "udział w działce 1/" + "9" * 100_000,  # no integer to Python, and no error
+    ],
+)
+def test_a_parcel_number_is_found_in_linear_time(text):
+    started = time.perf_counter()
+    RegexGuard().detect(text, {"PARCEL"})
     assert time.perf_counter() - started < 1.0
 
 
@@ -1194,6 +1238,31 @@ def test_a_street_and_its_number_in_form_fields_are_masked(text, values):
 
 
 @pytest.mark.parametrize(
+    ("text", "value"),
+    [
+        ("Ulica: Lipowa 5", "Lipowa 5"),
+        ("Ulica: Lipowa 5\nMiasto: Kraków", "Lipowa 5"),
+        ("Ulica: Lipowa 120\nkod pocztowy: 00-950", "Lipowa 120"),
+        ("Ulica: Lipowa 5A/3; Miasto: Kraków", "Lipowa 5A/3"),
+        ("Ulica: Lipowa nr 5, Miasto: Kraków", "Lipowa nr 5"),
+        ("Ulica: Lipowa 5 m. 3", "Lipowa 5 m. 3"),
+        ("Ulica: Jana Pawła II 12.", "Jana Pawła II 12"),
+        ("Ulica: 3 Maja 7", "3 Maja 7"),
+        ("street: Lipowa 5", "Lipowa 5"),
+    ],
+)
+def test_a_house_number_after_the_street_in_its_field_is_masked_with_it(text, value):
+    """A form with no field for the house number has it after the street. "Ulica: Lipowa 5"
+    went out as "Ulica: <ADRES_1> 5", unless the number had one or two digits and the next line
+    began with a capital letter, which read it as the day number of a name such as "3 Maja"."""
+    assert _found(text, "ADDRESS") == [value]
+
+
+def test_a_dotted_number_after_the_street_in_its_field_is_no_house_number():
+    assert _found("Ulica: Lipowa 5.2.1", "ADDRESS") == ["Lipowa"]
+
+
+@pytest.mark.parametrize(
     ("text", "town"),
     [
         ("UL. LIPOWA 5, 26-600 RADOM", "RADOM"),
@@ -1385,6 +1454,130 @@ def test_numbers_and_initials_outside_a_street_are_no_address(text):
 
 
 @pytest.mark.parametrize(
+    ("text", "address"),
+    [
+        ("Mieszkam przy ul. Lipowej 5. Od 5 lat pracuję jako księgowy.", "ul. Lipowej 5"),
+        ("Mieszkam przy ul. Lipowej 5. Od 2019 roku pracuję zdalnie.", "ul. Lipowej 5"),
+        ("Mieszkam przy ul. Lipowej 5. Mam 2 dzieci.", "ul. Lipowej 5"),
+        ("Mieszkam przy ul. Lipowej 5. W 2019 roku zmieniłem pracę.", "ul. Lipowej 5"),
+        ("Mieszkam przy ul. Lipowej 5. Wcześniej 3 lata w Radomiu.", "ul. Lipowej 5"),
+        ("Biuro: al. Jana Pawła II 12. Na 3 piętrze jest recepcja.", "al. Jana Pawła II 12"),
+        ("Adres: os. Słoneczne 4. Blok 2 stoi obok.", "os. Słoneczne 4"),
+        ("Mieszkam przy ulicy Lipowej nr 5. Od 5 lat pracuję.", "ulicy Lipowej nr 5"),
+        ("Mieszkam przy ul. Lipowej 5 m. 3. Od 5 lat pracuję.", "ul. Lipowej 5 m. 3"),
+        ("Mieszkam przy ul. Lipowej 5 lok. 2. Od 5 lat pracuję.", "ul. Lipowej 5 lok. 2"),
+        ("ADRES: UL. LIPOWA 5. OD 5 LAT BEZ ZMIAN.", "UL. LIPOWA 5"),
+        ("Adres: Zielony Zaułek 26. Od 5 lat bez zmian.", "Zielony Zaułek 26"),
+        ("Adres: ul. Mieszka 74. Od 5 lat bez zmian.", "ul. Mieszka 74"),
+    ],
+)
+def test_a_dot_after_the_house_number_ends_the_address(text, address):
+    """ "mieszkam przy ul. Lipowej 5. Od 5 lat pracuję" went out as "mieszkam przy <ADRES_1> lat
+    pracuję": the "5." was read as a number the street's name counts by, as in "83. Pułku", "Od"
+    as the next word of the name and the second 5 as the house number, so the start of the next
+    sentence was masked with the address. The same reading started an address at the number
+    itself where the street's kind or an address label stood right before it: "Zaułek 26. Od 5",
+    and "74. Od 5" after "Mieszka"."""
+    assert _found(text, "ADDRESS") == [address]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Zapłacił za 5. Od 5 lat nie płaci.",
+        "Rozdział 5. Od 5 lat bez zmian.",
+        "Osiedle ma bloków 12. Na 3 z nich są panele.",
+    ],
+)
+def test_a_number_that_ends_a_sentence_starts_no_address(text):
+    assert _found(text, "ADDRESS") == []
+
+
+def test_the_sentence_after_an_address_is_left_as_written():
+    text = (
+        "Popraw moje CV. Nazywam się Jan Kowalski, tel. 600 100 200, e-mail "
+        "jan.kowalski@example.com, mieszkam przy ul. Lipowej 5. Od 5 lat pracuję jako księgowy."
+    )
+    result = Anonymizer([RegexGuard()]).anonymize_sync(text)
+    assert result.anonymized.endswith("mieszkam przy <ADRES_1>. Od 5 lat pracuję jako księgowy.")
+    assert result.mapping["<ADRES_1>"] == "ul. Lipowej 5"
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "ul. Lipowa 5 m. 3",
+        "ul. Lipowa 5 lok. 2",
+        "ul. Lipowa 5/3",
+        "al. Jana Pawła II 12",
+        "os. Słoneczne 4",
+        "ul. 3 Maja 7",
+        "ul. Konstytucji 3 Maja 7",
+        "ul. 83. Pułku Strzelców 7",
+        "ul. Żołnierzy 8. Dywizji 5",
+        "ul. Marynarzy 1. Batalionu Pułku Morskiego 12",
+        "rondo 58. Lotniczego Pułku Szkolnego 3",
+        "ul. Ofiar 13. Grudnia 5",
+        "UL. ŻOŁNIERZY 8. DYWIZJI 5",
+    ],
+)
+def test_an_address_with_a_dot_inside_it_is_still_masked_whole(address):
+    """The dot of "m." and "lok." belongs to the flat number, and a number with a dot inside a
+    street's name counts a unit or names a day, as the TERYT register has them."""
+    assert _found(f"Adres: {address}", "ADDRESS") == [address]
+    assert _found(f"Mieszka przy {address}. Od 5 lat pracuje.", "ADDRESS") == [address]
+
+
+@pytest.mark.parametrize(
+    ("text", "address"),
+    [
+        ("Jan Kowalski\nul. Lipowa 5\nOd 2019 roku pracuję jako księgowy.", "ul. Lipowa 5"),
+        ("ul. Lipowa 5\nOd 5 lat pracuję jako księgowy.", "ul. Lipowa 5"),
+        ("ul. Lipowa 5\r\nMam 2 dzieci.", "ul. Lipowa 5"),
+        ("ul. Lipowa 5\nDoświadczenie 5 lat", "ul. Lipowa 5"),
+        ("Adres: ul. Lipowa 5\nPESEL 44051401359", "ul. Lipowa 5"),
+        ("Adres: ul. Lipowa 5\nNIP 5260000005", "ul. Lipowa 5"),
+        ("ul. Lipowa 5\nTel 600 100 200", "ul. Lipowa 5"),
+        ("ul. Lipowa 5\nKraków 30-001", "ul. Lipowa 5"),
+        ("al. Jana Pawła II 12\nPiętro 3", "al. Jana Pawła II 12"),
+        ("os. Słoneczne 4\nBlok 2 stoi obok.", "os. Słoneczne 4"),
+        ("ul. 3 Maja 5\nOd 2019 roku bez zmian.", "ul. 3 Maja 5"),
+        ("UL. LIPOWA 5\nOD 2019 ROKU BEZ ZMIAN", "UL. LIPOWA 5"),
+        ("Mieszka przy Lipowej 5\nOd 5 lat pracuje.", "Lipowej 5"),
+    ],
+)
+def test_the_end_of_a_line_after_the_house_number_ends_the_address(text, address):
+    """A CV has the address on a line of its own. "ul. Lipowa 5" with "Od 2019 roku" on the next
+    line went out as one address that ran on to the "2019": the 5 was read as the day number of
+    a name such as "3 Maja", the first word of the next line as the name's next word and the
+    number after it as the house number. With "PESEL 44051401359" on the next line, the PESEL
+    was masked as part of the address."""
+    assert _found(text, "ADDRESS") == [address]
+
+
+def test_a_number_on_the_line_after_an_address_keeps_its_own_type():
+    text = "Adres: ul. Lipowa 5\nPESEL 44051401359\nTel 600 100 200"
+    result = Anonymizer([RegexGuard()]).anonymize_sync(text)
+    assert result.anonymized == "Adres: <ADRES_1>\nPESEL <PESEL_1>\nTel <TELEFON_1>"
+    assert result.mapping["<ADRES_1>"] == "ul. Lipowa 5"
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "ul. Konstytucji 3\nMaja 5",
+        "ul. Żołnierzy 27\nWołyńskiej Dywizji Piechoty 5",
+        "ul. Bohaterów 14\nBrygady 7",
+        "ul. Jana\nPawła II 12",
+        "ul. Konstytucji 3 Maja 5",
+    ],
+)
+def test_a_street_name_broken_over_two_lines_is_still_masked_whole(address):
+    """A PDF breaks a long name where the line ends, also right after its number."""
+    assert _found(address, "ADDRESS") == [address]
+
+
+@pytest.mark.parametrize(
     "text",
     [
         "Prosimy o podanie numeru prawa jazdy (AB12345C78).",
@@ -1412,3 +1605,769 @@ def test_a_driving_licence_number_after_its_label_in_other_forms_is_masked(text)
 )
 def test_a_driving_licence_label_without_a_number_after_it_masks_nothing(text):
     assert masked(text, {"DRIVING_LICENCE"}) == text
+
+
+# ---------- land registers, parcels and case numbers ----------
+
+
+@pytest.mark.parametrize(
+    ("value", "ok"),
+    [
+        ("WA1M/00012345/1", True),
+        ("KR1P/00054321/4", True),
+        ("PO1P/00098765/7", True),
+        ("gd1g / 00011111 / 4", True),  # lowercase, the slashes spaced
+        ("WA1M/00012345/2", False),  # a wrong check digit
+        ("WA1Q/00012345/1", False),  # no court code has a Q
+        ("WA1M/0012345/1", False),  # seven digits
+        ("W11M/00012345/1", False),  # a digit where the code has a letter
+    ],
+)
+def test_land_register_check_digit(value, ok):
+    assert is_valid_land_register(value) is ok
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "Nieruchomość ma księgę wieczystą WA1M/00012345/1.",
+            "Nieruchomość ma księgę wieczystą <KW_1>.",
+        ),
+        ("Numer wa1m/00012345/1 z czatu.", "Numer <KW_1> z czatu."),
+        # After its label the shape is enough: a typo in the check digit still names the property.
+        ("KW nr WA1M/00012345/2 prowadzi sąd.", "KW nr <KW_1> prowadzi sąd."),
+        ("nr KW: KR1P/00054321/4", "nr KW: <KW_1>"),
+        (
+            "w księdze wieczystej KW o numerze PO1P/00098765/7",
+            "w księdze wieczystej KW o numerze <KW_1>",
+        ),
+        # A register from before the electronic one has a plain number.
+        (
+            "Księga wieczysta nr 12345 została zamknięta.",
+            "Księga wieczysta nr <KW_1> została zamknięta.",
+        ),
+    ],
+)
+def test_land_register_number_is_masked(text, expected):
+    assert masked(text, {"LAND_REGISTER"}) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Numer WA1M/00012345/2 bez etykiety i z błędną cyfrą kontrolną.",
+        "Dowód KW nr 1234 z kasy.",  # a cash voucher
+        "Opłata za wpis do księgi wieczystej 200 zł.",
+    ],
+)
+def test_land_register_lookalikes_are_not_masked(text):
+    assert masked(text, {"LAND_REGISTER"}) == text
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("działka ewidencyjna nr 123/4", "działka ewidencyjna nr <DZIALKA_1>"),
+        ("Działka 123/4 o powierzchni 0,1200 ha", "Działka <DZIALKA_1> o powierzchni 0,1200 ha"),
+        ("działka gruntu oznaczona numerem 245", "działka gruntu oznaczona numerem <DZIALKA_1>"),
+        (
+            "działki nr 12/3, 12/4 i 15/1",
+            "działki nr <DZIALKA_1>, <DZIALKA_2> i <DZIALKA_3>",
+        ),
+        ("dz. ew. 77/1 oraz dz. nr 78/2", "dz. ew. <DZIALKA_1> oraz dz. nr <DZIALKA_2>"),
+        ("nr działki: 456/7", "nr działki: <DZIALKA_1>"),
+        ("Identyfikator 146501_8.0101.123/4", "Identyfikator <DZIALKA_1>"),
+        ("Identyfikator 146501_8.0101.AR_12.55/6", "Identyfikator <DZIALKA_1>"),
+    ],
+)
+def test_parcel_number_is_masked(text, expected):
+    assert masked(text, {"PARCEL"}) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # "Działce" and "działek" have no "k" after the "ł".
+        ("Dom stoi na działce nr 123/4.", "Dom stoi na działce nr <DZIALKA_1>."),
+        ("Dom stoi na działce 123/4.", "Dom stoi na działce <DZIALKA_1>."),
+        (
+            "Dom stoi na działce ewidencyjnej nr 123/4.",
+            "Dom stoi na działce ewidencyjnej nr <DZIALKA_1>.",
+        ),
+        ("Sprzedaż działek nr 12/3 i 12/4.", "Sprzedaż działek nr <DZIALKA_1> i <DZIALKA_2>."),
+        (
+            "Podział działek nr 12/3, 12/4 i 15/1.",
+            "Podział działek nr <DZIALKA_1>, <DZIALKA_2> i <DZIALKA_3>.",
+        ),
+        ("na działce gruntu o numerze 245", "na działce gruntu o numerze <DZIALKA_1>"),
+        (
+            "działek oznaczonych numerami 101 i 102",
+            "działek oznaczonych numerami <DZIALKA_1> i <DZIALKA_2>",
+        ),
+        ("DOM NA DZIAŁCE NR 123/4", "DOM NA DZIAŁCE NR <DZIALKA_1>"),
+        # The reversed order.
+        ("numery działek 45/6 i 45/7", "numery działek <DZIALKA_1> i <DZIALKA_2>"),
+        ("Nr działek: 45/6, 45/7", "Nr działek: <DZIALKA_1>, <DZIALKA_2>"),
+        # Typed without Polish letters.
+        ("dom stoi na dzialce nr 123/4", "dom stoi na dzialce nr <DZIALKA_1>"),
+        ("dom stoi na dzialce 123/4", "dom stoi na dzialce <DZIALKA_1>"),
+        ("sprzedaz dzialek nr 12/3 i 12/4", "sprzedaz dzialek nr <DZIALKA_1> i <DZIALKA_2>"),
+        ("numery dzialek 45/6", "numery dzialek <DZIALKA_1>"),
+    ],
+)
+def test_parcel_number_is_masked_after_dzialce_and_dzialek(text, expected):
+    assert masked(text, {"PARCEL"}) == expected
+
+
+@pytest.mark.parametrize(
+    "word",
+    [
+        *("działka", "działki", "działce", "działkę", "działką", "działko"),  # one, in each case
+        *("działek", "działkom", "działkami", "działkach"),  # several
+        *("dzialka", "dzialki", "dzialce", "dzialke", "dzialek", "dzialkach"),  # no Polish letters
+        *("Działce", "DZIAŁEK"),
+    ],
+)
+def test_parcel_number_is_masked_after_every_form_of_the_word(word):
+    assert masked(f"{word} nr 123/4", {"PARCEL"}) == f"{word} nr <DZIALKA_1>"
+    assert masked(f"{word} 123/4", {"PARCEL"}) == f"{word} <DZIALKA_1>"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # The register after the word for a number.
+        ("działka o numerze ewidencyjnym 123/4", "działka o numerze ewidencyjnym <DZIALKA_1>"),
+        (
+            "na działce oznaczonej numerem ewidencyjnym 123/4",
+            "na działce oznaczonej numerem ewidencyjnym <DZIALKA_1>",
+        ),
+        (
+            "działki o numerach ewidencyjnych 12/3 i 12/4",
+            "działki o numerach ewidencyjnych <DZIALKA_1> i <DZIALKA_2>",
+        ),
+        ("działka nr ew. 123/4", "działka nr ew. <DZIALKA_1>"),
+        ("działka nr ewid. 123/4", "działka nr ewid. <DZIALKA_1>"),
+        ("działka o nr. ewid.: 123/4", "działka o nr. ewid.: <DZIALKA_1>"),
+        ("działka o numerze geodezyjnym 123/4", "działka o numerze geodezyjnym <DZIALKA_1>"),
+        ("działka nr geod. 123/4", "działka nr geod. <DZIALKA_1>"),
+        # The register right after the word "działka".
+        ("studnia na działce ew. nr 245", "studnia na działce ew. nr <DZIALKA_1>"),
+        ("działka ewid. nr 123/4", "działka ewid. nr <DZIALKA_1>"),
+        ("działka ew. 123/4", "działka ew. <DZIALKA_1>"),
+        ("działka geodezyjna nr 123/4", "działka geodezyjna nr <DZIALKA_1>"),
+        # "Oznaczona", cut short and with the register's full name.
+        ("działka ozn. nr 123/4", "działka ozn. nr <DZIALKA_1>"),
+        (
+            "działka oznaczona w ewidencji gruntów numerem 123/4",
+            "działka oznaczona w ewidencji gruntów numerem <DZIALKA_1>",
+        ),
+        (
+            "działka gruntu oznaczona w ewidencji gruntów i budynków numerem 245",
+            "działka gruntu oznaczona w ewidencji gruntów i budynków numerem <DZIALKA_1>",
+        ),
+    ],
+)
+def test_parcel_number_is_masked_next_to_the_name_of_its_register(text, expected):
+    assert masked(text, {"PARCEL"}) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("działka niezabudowana nr 123/4", "działka niezabudowana nr <DZIALKA_1>"),
+        ("działka gruntu niezabudowana nr 123/4", "działka gruntu niezabudowana nr <DZIALKA_1>"),
+        ("działka sąsiednia nr 123/5", "działka sąsiednia nr <DZIALKA_1>"),
+        ("do dzialki sasiedniej 123/5", "do dzialki sasiedniej <DZIALKA_1>"),
+        ("działka rekreacyjna nr 123/4", "działka rekreacyjna nr <DZIALKA_1>"),
+        ("działka inwestycyjna 123/4", "działka inwestycyjna <DZIALKA_1>"),
+        ("działka drogowa nr 245", "działka drogowa nr <DZIALKA_1>"),
+        ("działka ogrodowa nr 245", "działka ogrodowa nr <DZIALKA_1>"),
+        ("działka gminna nr 245/1", "działka gminna nr <DZIALKA_1>"),
+    ],
+)
+def test_parcel_number_is_masked_after_a_word_describing_the_parcel(text, expected):
+    assert masked(text, {"PARCEL"}) == expected
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        *("gruntu", "gruntowa", "budowlana", "rolna", "leśna", "lesna"),
+        *("zabudowana", "niezabudowana", "uzbrojona", "nieuzbrojona"),
+        *("drogowa", "inwestycyjna", "usługowa", "uslugowa", "przemysłowa", "przemyslowa"),
+        *("rekreacyjna", "letniskowa", "siedliskowa", "ogrodowa", "gminna", "wydzielona"),
+        *("sąsiednia", "sasiednia", "przyległa", "przylegla"),
+        *("ewidencyjna", "geodezyjna", "ew.", "ewid.", "geod."),
+    ],
+)
+def test_parcel_number_is_masked_after_each_word_describing_a_parcel(kind):
+    assert masked(f"działka {kind} nr 123/4", {"PARCEL"}) == f"działka {kind} nr <DZIALKA_1>"
+    assert masked(f"działka {kind} 123/4", {"PARCEL"}) == f"działka {kind} <DZIALKA_1>"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # No word for a number: each one needs its slash.
+        (
+            "Inwestycja na działkach 12/3, 12/4 i 15/1.",
+            "Inwestycja na działkach <DZIALKA_1>, <DZIALKA_2> i <DZIALKA_3>.",
+        ),
+        ("działki 12/3 oraz 12/4", "działki <DZIALKA_1> oraz <DZIALKA_2>"),
+        ("udziały w działkach 12/3 i 12/4", "udziały w działkach <DZIALKA_1> i <DZIALKA_2>"),
+        ("działki 12/3 i 150", "działki <DZIALKA_1> i 150"),
+        # The word for a number said again.
+        (
+            "działki nr 12/3, nr 12/4 i nr 15/1",
+            "działki nr <DZIALKA_1>, nr <DZIALKA_2> i nr <DZIALKA_3>",
+        ),
+        ("działek nr 12/3 i nr 12/4", "działek nr <DZIALKA_1> i nr <DZIALKA_2>"),
+        # In capitals.
+        ("SPRZEDAŻ DZIAŁEK NR 12/3 I 12/4", "SPRZEDAŻ DZIAŁEK NR <DZIALKA_1> I <DZIALKA_2>"),
+        ("DZIAŁKI NR 12/3 ORAZ 12/4", "DZIAŁKI NR <DZIALKA_1> ORAZ <DZIALKA_2>"),
+        # Without a slash, after the word for a number.
+        (
+            "Działki nr 101, 102 i 103 położone w obrębie 0005.",
+            "Działki nr <DZIALKA_1>, <DZIALKA_2> i <DZIALKA_3> położone w obrębie 0005.",
+        ),
+        ("dz. nr 101, 102, 103", "dz. nr <DZIALKA_1>, <DZIALKA_2>, <DZIALKA_3>"),
+        # Joined by "a".
+        (
+            "Granica między działkami 245/3 a 245/4 biegnie wzdłuż rowu.",
+            "Granica między działkami <DZIALKA_1> a <DZIALKA_2> biegnie wzdłuż rowu.",
+        ),
+        ("między działkami nr 245 a 246", "między działkami nr <DZIALKA_1> a <DZIALKA_2>"),
+    ],
+)
+def test_every_parcel_of_a_list_is_masked(text, expected):
+    assert masked(text, {"PARCEL"}) == expected
+
+
+def test_a_parcel_after_a_comma_and_a_new_clause_is_not_of_the_list():
+    """Without the word for a number each one needs its slash, and ", a" opens a new clause."""
+    text = "Działki 245/3 i 245/4 kupiono w 2019 r., a 246 w 2021 r."
+    assert masked(text, {"PARCEL"}) == (
+        "Działki <DZIALKA_1> i <DZIALKA_2> kupiono w 2019 r., a 246 w 2021 r."
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("dz nr 123/4", "dz nr <DZIALKA_1>"),  # the dot left out
+        ("dz. ewid. nr 123/4", "dz. ewid. nr <DZIALKA_1>"),
+        ("dz. nr ew. 123/4", "dz. nr ew. <DZIALKA_1>"),
+        ("dz. nr ewid. 123/4", "dz. nr ewid. <DZIALKA_1>"),
+        ("dz. o nr ew. 123/4", "dz. o nr ew. <DZIALKA_1>"),
+        ("dz. ewid. 123/4", "dz. ewid. <DZIALKA_1>"),
+        ("dz. geod. 123/4", "dz. geod. <DZIALKA_1>"),
+        ("dz. nr: 123/4", "dz. nr: <DZIALKA_1>"),
+        ("DZ. NR 123/4", "DZ. NR <DZIALKA_1>"),
+        # The reversed order.
+        ("Nr ewid. działki: 123/4", "Nr ewid. działki: <DZIALKA_1>"),
+        ("nr ew. działki 245", "nr ew. działki <DZIALKA_1>"),
+        ("numer ewidencyjny działki: 245", "numer ewidencyjny działki: <DZIALKA_1>"),
+        ("numer geodezyjny działki 245", "numer geodezyjny działki <DZIALKA_1>"),
+        (
+            "Numery ewidencyjne działek: 12/3, 12/4",
+            "Numery ewidencyjne działek: <DZIALKA_1>, <DZIALKA_2>",
+        ),
+        ("numer działki gruntu 245", "numer działki gruntu <DZIALKA_1>"),
+    ],
+)
+def test_parcel_number_is_masked_after_the_abbreviation_and_in_the_reversed_order(text, expected):
+    assert masked(text, {"PARCEL"}) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Działka: 123/4, obręb 0001", "Działka: <DZIALKA_1>, obręb 0001"),
+        ("Działki: 12/3, 12/4", "Działki: <DZIALKA_1>, <DZIALKA_2>"),
+        ("Działka: nr 123/4, obręb 0001", "Działka: nr <DZIALKA_1>, obręb 0001"),
+        ("działka (nr 123/4) przy lesie", "działka (nr <DZIALKA_1>) przy lesie"),
+    ],
+)
+def test_parcel_number_is_masked_after_a_colon_and_in_a_bracket(text, expected):
+    assert masked(text, {"PARCEL"}) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # An area and a price.
+        (
+            "Działka nr 123/4, 1500 m2, cena 250 000 zł.",
+            "Działka nr <DZIALKA_1>, 1500 m2, cena 250 000 zł.",
+        ),
+        ("działka nr 123/4 i 300 m2 ogrodu", "działka nr <DZIALKA_1> i 300 m2 ogrodu"),
+        ("dz. nr 123/4, 120 m²", "dz. nr <DZIALKA_1>, 120 m²"),
+        ("nr działki 245, 1200 mkw", "nr działki <DZIALKA_1>, 1200 mkw"),
+        (
+            "działka nr 123/4, 1500 metrów kwadratowych",
+            "działka nr <DZIALKA_1>, 1500 metrów kwadratowych",
+        ),
+        (
+            "Działka nr 123/4, 350 000 do negocjacji.",
+            "Działka nr <DZIALKA_1>, 350 000 do negocjacji.",
+        ),
+        ("Działka nr 123/4, 250 tys. zł.", "Działka nr <DZIALKA_1>, 250 tys. zł."),
+        ("działka nr 123/4, 100% udziałów", "działka nr <DZIALKA_1>, 100% udziałów"),
+        ("działka nr 123/4, 600 700 800", "działka nr <DZIALKA_1>, 600 700 800"),
+        # A year and a date.
+        (
+            "Działka nr 123/4, 2024 r., akt notarialny.",
+            "Działka nr <DZIALKA_1>, 2024 r., akt notarialny.",
+        ),
+        (
+            "działki nr 12/3, 15/03/2024 r. podpisano umowę",
+            "działki nr <DZIALKA_1>, 15/03/2024 r. podpisano umowę",
+        ),
+        ("działki 12/3, 15/03/2024 r.", "działki <DZIALKA_1>, 15/03/2024 r."),
+        # A share.
+        ("działka nr 123/4, 1/2 udziału w drodze", "działka nr <DZIALKA_1>, 1/2 udziału w drodze"),
+        ("działka 12/3, 1/2 udziału w drodze", "działka <DZIALKA_1>, 1/2 udziału w drodze"),
+        (
+            "działki 12/3, 12/4 i 1/2 części drogi",
+            "działki <DZIALKA_1>, <DZIALKA_2> i 1/2 części drogi",
+        ),
+    ],
+)
+def test_an_area_an_amount_a_date_or_a_share_after_a_parcel_is_not_read_as_one_more(text, expected):
+    assert masked(text, {"PARCEL"}) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("działka nr 24/7", "działka nr <DZIALKA_1>"),
+        ("działki 12/3 i 24/7", "działki <DZIALKA_1> i <DZIALKA_2>"),
+        ("działka nr 1/2", "działka nr <DZIALKA_1>"),
+        ("obręb 5, działka 1/2", "obręb 5, działka <DZIALKA_1>"),
+        ("udział w działce 123/4", "udział w działce <DZIALKA_1>"),
+        ("udział w działce nr 1/2", "udział w działce nr <DZIALKA_1>"),
+        ("działka nr 12/3/2024", "działka nr <DZIALKA_1>"),
+        # After the word for a number, whatever follows: the next field of a form.
+        ("Nr działki 245 Rok budowy 1985", "Nr działki <DZIALKA_1> Rok budowy 1985"),
+        ("Działka nr 245 ha 0,5", "Działka nr <DZIALKA_1> ha 0,5"),
+        (
+            "Działki nr 101, 102 Rok budowy 1985",
+            "Działki nr <DZIALKA_1>, <DZIALKA_2> Rok budowy 1985",
+        ),
+        # With a slash and no part of a whole, before an area too.
+        ("Działka 123/4 567 m2", "Działka <DZIALKA_1> 567 m2"),
+        ("dz. 123/4 567 m2", "dz. <DZIALKA_1> 567 m2"),
+    ],
+)
+def test_a_parcel_number_that_could_be_read_otherwise_is_still_masked(text, expected):
+    """A word for a number, or a slash in a number that is no part of a whole, settles it."""
+    assert masked(text, {"PARCEL"}) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Działka 1200 m2 w spokojnej okolicy.",  # its area
+        "Art. 123/4 kodeksu, udział 1/2 w nieruchomości.",
+        "To nie moja działka, 12/3 zespołu się zgodziło.",  # a field of work, a comma between
+        "Dom stoi na działce 1200 m2.",
+        "Na działce stoi 5 domów.",
+        "Z 20 działek 12 jest zabudowanych, na dzialce 1200 m2 nic.",  # a count
+        "Na działce 5 domów, a 12/3 zespołu na urlopie.",
+        "Odczyt na podziałce 1/10 mm, wśród podziałek 12/3.",  # a scale, not a parcel
+        "Jestem na działce 24/7.",  # round the clock
+        "Monitoring działki 24/7, 365 dni w roku.",
+        "Dostęp do działki 24/7/365.",
+        "Podział działki 50/50 między rodzeństwo.",  # in halves
+        "Działka 1/2 ha pod lasem.",  # a part of a hectare
+        "Dom na działce 3/4 hektara.",
+        "Sprzedam udział w działce 1/2.",  # a share
+        "Udział w działce: 1/2",
+        "Kupię działkę ew. 1/2 działki.",  # "ewentualnie", and a half of one
+        "Dom 150 m2, pow. dz. 800 m2, garaż.",  # the parcel's area after the abbreviation
+        "Dom z garażem, pow. dz. 1200 mkw.",
+        "Działka przy drodze wojewódzkiej nr 780.",  # the road's number
+        "dz 123/4",  # neither the dot nor "nr"
+        "Dz. U. 2024 poz. 1256",
+        "Dz. U. Nr 16, poz. 93",
+    ],
+)
+def test_parcel_lookalikes_are_not_masked(text):
+    assert masked(text, {"PARCEL"}) == text
+
+
+def test_a_parcel_in_a_listing_is_masked_among_every_type():
+    text = "Działka nr 123/4, 1500 m2, cena 250 000 zł, tel. 600 700 800."
+    assert masked(text) == "Działka nr <DZIALKA_1>, 1500 m2, cena 250 000 zł, tel. <TELEFON_1>."
+
+
+def test_a_parcel_after_na_dzialce_is_masked_among_every_type():
+    text = "Dom stoi na działce nr 123/4, obok działek nr 12/3 i 12/4, tel. 600 700 800."
+    assert masked(text) == (
+        "Dom stoi na działce nr <DZIALKA_1>, obok działek nr <DZIALKA_2> i <DZIALKA_3>, "
+        "tel. <TELEFON_1>."
+    )
+
+
+def test_a_date_after_a_list_of_parcels_is_not_read_as_one_more():
+    text = "działki nr 12/3, 15.03.2024 r. podpisano umowę"
+    assert masked(text, {"PARCEL"}) == "działki nr <DZIALKA_1>, 15.03.2024 r. podpisano umowę"
+
+
+def test_a_short_parcel_number_without_a_slash_stays_readable():
+    """A value is masked wherever it appears again: "działka nr 12" would take "12 miesięcy"."""
+    text = "działka nr 12, umowa na 12 miesięcy"
+    assert masked(text, {"PARCEL"}) == text
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Sygn. akt I C 1234/25", "Sygn. akt <SYGNATURA_1>"),
+        ("w sprawie II AKa 12/24 sąd", "w sprawie <SYGNATURA_1> sąd"),
+        ("XII GC 456/2024", "<SYGNATURA_1>"),
+        ("nakaz I Nc-e 1234/25", "nakaz <SYGNATURA_1>"),
+        ("wyrok II SA/Wa 123/23", "wyrok <SYGNATURA_1>"),
+        ("komornik, sygn. akt KM 123/24", "komornik, sygn. akt <SYGNATURA_1>"),
+        ("TK, sygn. K 12/23", "TK, sygn. <SYGNATURA_1>"),
+        ("sygnatura akt: Km 55/24.", "sygnatura akt: <SYGNATURA_1>."),
+        ("prokuratura PR 1 Ds. 1234.2024.", "prokuratura <SYGNATURA_1>."),
+        ("Repertorium A nr 1234/2024", "Repertorium A nr <SYGNATURA_1>"),
+        ("Rep. A 567/2023", "Rep. A <SYGNATURA_1>"),
+    ],
+)
+def test_case_number_is_masked(text, expected):
+    assert masked(text, {"CASE_NUMBER"}) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Art. 123/4 kc, udział 1/2, ISO 27001.",
+        "Rata 1/12 rocznie, III kwartał 2024.",
+        "Termin 12/03/2024 i 3 Ds 5.",
+        "Rozporządzenie (UE) 2016/679.",
+    ],
+)
+def test_case_number_lookalikes_are_not_masked(text):
+    assert masked(text, {"CASE_NUMBER"}) == text
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # A bailiff's register tells its case without "sygn.".
+        ("egzekucję w sprawie Km 1532/23", "egzekucję w sprawie <SYGNATURA_1>"),
+        ("sprawa egzekucyjna Km 1532/23", "sprawa egzekucyjna <SYGNATURA_1>"),
+        ("w sprawie KM 1532/23 zajęto konto", "w sprawie <SYGNATURA_1> zajęto konto"),
+        ("Dot.: Km 1532/2023", "Dot.: <SYGNATURA_1>"),
+        ("pismo komornika (Km. 1532/23)", "pismo komornika (<SYGNATURA_1>)"),
+        # A letter's date on the line above: a line's end is no number's.
+        ("Kartuzy, 12.03.2024\nKm 1532/23", "Kartuzy, 12.03.2024\n<SYGNATURA_1>"),
+        ("alimenty: Kmp 12/20 i KmP 7/21", "alimenty: <SYGNATURA_1> i <SYGNATURA_2>"),
+        ("GKm 45/21, GKM 46/21", "<SYGNATURA_1>, <SYGNATURA_2>"),
+        ("Kms 3/24, Kmn 8/24, Kmo 120/24", "<SYGNATURA_1>, <SYGNATURA_2>, <SYGNATURA_3>"),
+        # In lowercase, as a chat writes it, after a word that names a case.
+        ("w sprawie km 1532/23", "w sprawie <SYGNATURA_1>"),
+        ("sygn. akt: km 1532/23", "sygn. akt: <SYGNATURA_1>"),
+        ("egzekucja km 1532/23", "egzekucja <SYGNATURA_1>"),
+        ("komornik km 1532/23 zajal konto", "komornik <SYGNATURA_1> zajal konto"),
+        ("sprawa egzekucyjna nr kmp 12/20", "sprawa egzekucyjna nr <SYGNATURA_1>"),
+        ("postepowanie egzekucyjne gkm 45/21", "postepowanie egzekucyjne <SYGNATURA_1>"),
+    ],
+)
+def test_a_bailiffs_case_number_is_masked_without_its_label(text, expected):
+    assert masked(text, {"CASE_NUMBER"}) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Jechał 15 km/h, potem 120 Km/h.",
+        "Tabela: Km 5/2, Km 7/3.",  # a one-digit year is no year
+        # A car's power and the month it was registered; a distance and an hour.
+        "Silnik 150 KM 03/2021, przebieg 120 tys. km.",
+        "moc 122\u00a0KM 2019/20",
+        "Trasa 15 Km 12/24 h",
+        "Moc w KM\n12/24",  # a line apart
+        # A kilometre in lowercase with no word that names a case.
+        "przebieg km 12/24",
+        "sprawozdanie km 12/2024",
+        "str. 12/24, poz. 3/24, k. 15/23",  # pages and items
+        "Termin 12/2024, PKm 12/24, Kmicic 12/24.",
+    ],
+)
+def test_bailiff_case_number_lookalikes_are_not_masked(text):
+    assert masked(text, {"CASE_NUMBER"}) == text
+
+
+def test_a_bailiffs_case_number_is_masked_among_every_type():
+    text = "Komornik prowadzi egzekucję w sprawie Km 1532/23 od 12.03.2024 r., tel. 600 700 800."
+    assert masked(text) == (
+        "Komornik prowadzi egzekucję w sprawie <SYGNATURA_1> od <DATA_1> r., tel. <TELEFON_1>."
+    )
+
+
+def test_a_case_number_keeps_one_token_wherever_it_appears():
+    text = "W sprawie I C 1234/25 wydano wyrok. Sygn. akt I C 1234/25."
+    assert masked(text) == "W sprawie <SYGNATURA_1> wydano wyrok. Sygn. akt <SYGNATURA_1>."
+
+
+def test_land_register_parcel_and_case_number_are_masked_by_default():
+    from polanon import DEFAULT_ENABLED
+
+    assert {"LAND_REGISTER", "PARCEL", "CASE_NUMBER"} <= DEFAULT_ENABLED
+    text = "KW WA1M/00012345/1, działka nr 123/4, sygn. akt I C 1234/25."
+    result = Anonymizer([RegexGuard()]).anonymize_sync(text)
+    assert result.anonymized == "KW <KW_1>, działka nr <DZIALKA_1>, sygn. akt <SYGNATURA_1>."
+
+
+# ---------- coordinates, KSeF numbers and case references ----------
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Pozycja GPS 50.0413, 21.9990.", "Pozycja GPS <GPS_1>."),
+        ("Jestem tutaj: 50.0413,21.9990", "Jestem tutaj: <GPS_1>"),
+        ("Punkt 50.0413N 21.9990E przy drodze.", "Punkt <GPS_1> przy drodze."),
+        ("50.0413° N, 21.9990° E", "<GPS_1>"),
+        ("N 50.0413, E 21.9990", "<GPS_1>"),
+        ("21.9990E 50.0413N", "<GPS_1>"),  # the letters say which is which
+        ("Opera, -33.8568, 151.2153.", "Opera, <GPS_1>."),
+        ("wpis z koordynatą (50.061, 19.938)", "wpis z koordynatą (<GPS_1>)"),
+        ("geo:50.0413,21.9990", "geo:<GPS_1>"),
+        ("50.0413, 21.9990, 220 m n.p.m.", "<GPS_1>, 220 m n.p.m."),
+        # After a label a Polish decimal comma, and a space alone between the numbers.
+        ("Współrzędne: 50,0413 21,9990", "Współrzędne: <GPS_1>"),
+        (
+            "współrzędne geograficzne (WGS84): 50,0413; 21,9990",
+            "współrzędne geograficzne (WGS84): <GPS_1>",
+        ),
+        ("lat/lng: 50,0413, 21,9990", "lat/lng: <GPS_1>"),
+        ("lokalizacja 50.0413 21.9990", "lokalizacja <GPS_1>"),
+        ("GPS: N 50,0413 E 21,9990", "GPS: <GPS_1>"),
+        ("GPS -33,8568 151,2153", "GPS <GPS_1>"),  # the minus is the hemisphere's
+        # Degrees, minutes and seconds, or degrees and decimal minutes.
+        ("Punkt 50°02'28.7\"N 21°59'56.4\"E na mapie.", "Punkt <GPS_1> na mapie."),
+        ("N 50°02.478' E 021°59.940'", "<GPS_1>"),
+        ("50° 02\u2032 28\u2033 N, 21° 59\u2032 56\u2033 E", "<GPS_1>"),  # primes
+    ],
+)
+def test_coordinates_are_masked(text, expected):
+    assert masked(text, {"COORDINATES"}) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "https://www.google.com/maps?q=50.0413,21.9990",
+            "https://www.google.com/maps?q=<GPS_1>",
+        ),
+        (
+            "https://www.google.com/maps/@50.0413,21.9990,17z",
+            "https://www.google.com/maps/@<GPS_1>,17z",
+        ),
+        (
+            "https://www.google.com/maps/search/?api=1&query=50.0413%2C21.9990",
+            "https://www.google.com/maps/search/?api=1&query=<GPS_1>",
+        ),
+        # A key between the two numbers stays readable: each number is a value of its own.
+        (
+            "maps/place/Rynek/@50.0413,21.9990,17z/data=!3m1!4b1!8m2!3d50.0414!4d21.9991",
+            "maps/place/Rynek/@<GPS_1>,17z/data=!3m1!4b1!8m2!3d<GPS_2>!4d<GPS_3>",
+        ),
+        (
+            "openstreetmap.org/?mlat=50.0413&mlon=21.9990#map=17/50.0413/21.9990",
+            "openstreetmap.org/?mlat=<GPS_1>&mlon=<GPS_2>#map=17/<GPS_3>",
+        ),
+    ],
+)
+def test_coordinates_in_a_map_link_are_masked(text, expected):
+    assert masked(text, {"COORDINATES"}) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "Trasa: 50.0413, 21.9990; 50.0500, 22.0100; 50.0600, 22.0200",
+            "Trasa: <GPS_1>; <GPS_2>; <GPS_3>",
+        ),
+        ("Punkty 50.0413N 21.9990E, 50.0414N 21.9991E", "Punkty <GPS_1>, <GPS_2>"),
+        ("id,lat,lon\n1,50.0413,21.9990\n2,50.0500,22.0100", "id,lat,lon\n1,<GPS_1>\n2,<GPS_2>"),
+    ],
+)
+def test_each_point_of_a_list_of_points_is_masked(text, expected):
+    """A list of numbers is no point, but points joined otherwise than their numbers are."""
+    assert masked(text, {"COORDINATES"}) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            '{"latitude": 50.0413, "longitude": 21.9990, "radius": 100}',
+            '{"latitude": <GPS_1>, "longitude": <GPS_2>, "radius": 100}',
+        ),
+        ('{"lng": 21.9990, "lat": 50.0413}', '{"lng": <GPS_1>, "lat": <GPS_2>}'),
+        ("lat=50.0413&lon=21.9990", "lat=<GPS_1>&lon=<GPS_2>"),
+        (
+            "szerokość geograficzna 50,0413, długość geograficzna 21,9990",
+            "szerokość geograficzna <GPS_1>, długość geograficzna <GPS_2>",
+        ),
+    ],
+)
+def test_a_latitude_and_a_longitude_under_keys_of_their_own_are_masked_apart(text, expected):
+    assert masked(text, {"COORDINATES"}) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Raty 1.200, 3.400 zł.",  # thousands grouped by a dot
+        "Ceny: 1.200, 3.400 i 5.600 zł",
+        "PLN 1.200, 3.400",
+        "Kwota 1.234,56 zł, kurs 4,2915 zł",
+        "Wersje 1.2.3, 4.5.6 i 10.0.1, wydanie 2024.1015.0001.",
+        "Wynik 2:1, 3:0, w sumie 1.5 pkt",
+        "Adresy 10.0.0.1, 10.0.0.2 i 192.168.1.1.",
+        "Terminy 15.03.2024, 16.03.2024.",
+        "Pozycja 50.04, 21.99",  # two decimals: a kilometre, no closer than the town
+        "50°02'N 21°59'E",  # degrees and minutes alone, two kilometres
+        "Punkt 121.4737, 31.2304",  # no latitude is over 90 degrees
+        "50.0413N 21.9990N",  # two latitudes
+        "50,0413 21,9990",  # a decimal comma without a label: two amounts as well
+        "50.0413 21.9990",  # a space alone, without a label, a letter or a degree sign
+        "Pomiary 0.1234, 0.5678, 0.9012 i 0.3456.",  # a row of measurements
+        "0.1234,0.5678,0.9012,0.3456",
+        "precision 0.912, recall 0.874",
+        "W pokoju jest 21,5°C, a na zewnątrz 17°C.",
+        "szerokość 1,500 m, długość 2,500 m",  # a width and a length
+        "Ma 67 lat: 50.0413 to jej numer.",  # "lat" is the Polish for "years"
+        "telefon +48.414 204.7337 albo +19.99017.9064",
+    ],
+)
+def test_coordinate_lookalikes_are_not_masked(text):
+    assert masked(text, {"COORDINATES"}) == text
+
+
+@pytest.mark.parametrize(
+    ("value", "ok"),
+    [
+        ("5260000005-20250626-0A1B2C3D4E5F-F9", True),
+        ("1111111111-20260215-00A3F19C0B7E-26", True),
+        ("5260000005-20250626-0a1b2c3d4e5f-f9", True),  # lowercase
+        ("5260000005-20250626-0A1B2C3D4E5F-F8", False),  # a wrong checksum
+        ("5260000005-20250627-0A1B2C3D4E5F-F9", False),  # a digit changed
+        ("5260000005-20250626-0A1B2C3D4E5G-F9", False),  # not hexadecimal
+        ("5260000005-20250626-0A1B2C3D4E5F", False),  # no checksum
+    ],
+)
+def test_ksef_checksum(value, ok):
+    assert is_valid_ksef(value) is ok
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "Faktura KSeF 5260000005-20250626-0A1B2C3D4E5F-F9 z dnia",
+            "Faktura KSeF <KSEF_1> z dnia",
+        ),
+        ("Numer 1111111111-20260215-00A3F19C0B7E-26 w KSeF.", "Numer <KSEF_1> w KSeF."),
+        # After its label the shape is enough: a number copied with a typo still names the invoice.
+        (
+            "numer KSeF: 5260000005-20250626-0A1B2C3D4E5F-00",
+            "numer KSeF: <KSEF_1>",
+        ),
+        ("nr ksef 5260000005-20250626-0a1b2c3d4e5f-f9", "nr ksef <KSEF_1>"),
+        ("UPO_5260000005-20250626-0A1B2C3D4E5F-F9.xml", "UPO_<KSEF_1>.xml"),  # a file's name
+    ],
+)
+def test_ksef_number_is_masked(text, expected):
+    assert masked(text, {"KSEF"}) == expected
+
+
+def test_a_ksef_number_is_masked_whole_rather_than_its_seller_s_nip():
+    text = "NIP 5260000005, faktura KSeF 5260000005-20250626-0A1B2C3D4E5F-F9."
+    assert masked(text) == "NIP <NIP_1>, faktura KSeF <KSEF_1>."
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Numer 5260000005-20250626-0A1B2C3D4E5F-00 bez etykiety i z błędną sumą.",
+        "NIP 5260000005, data 20250626.",
+        "Zamówienie 5260000005-20250626 w KSeF.",
+        "Plik 5260000005-20251326-0A1B2C3D4E5F-F9 z miesiącem 13.",
+        "Numer 15260000005-20250626-0A1B2C3D4E5F-F9 ma jedenaście cyfr na początku.",
+    ],
+)
+def test_ksef_lookalikes_are_not_masked(text):
+    assert masked(text, {"KSEF"}) == text
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Znak sprawy GK.6730.123.2024.AB", "Znak sprawy <ZNAK_SPRAWY_1>"),
+        ("Znak sprawy: OR.0012.3.2024", "Znak sprawy: <ZNAK_SPRAWY_1>"),
+        ("W sprawie ZP.271.1.2024 wpłynęły oferty.", "W sprawie <ZNAK_SPRAWY_1> wpłynęły oferty."),
+        ("Decyzja WK-II.5410.127.2024 z dnia", "Decyzja <ZNAK_SPRAWY_1> z dnia"),
+        ("Sprawa GKiN.6840.1.2024.JK.", "Sprawa <ZNAK_SPRAWY_1>."),
+        ("Pismo 1471-SPV.4011.1.2024 urzędu.", "Pismo <ZNAK_SPRAWY_1> urzędu."),
+        ("Pismo 0111-KDIB1-3.4010.123.2024.1.AB.", "Pismo <ZNAK_SPRAWY_1>."),
+        ("WSO.ZP.271.1.2024", "<ZNAK_SPRAWY_1>"),
+        ("Decyzja_GK.6730.123.2024.pdf", "Decyzja_<ZNAK_SPRAWY_1>.pdf"),  # a file's name
+        (
+            "W odpowiedzi na pismo o znaku RG.6220.5.2024.MKo informuję",
+            "W odpowiedzi na pismo o znaku <ZNAK_SPRAWY_1> informuję",
+        ),
+        # After its label in lowercase, without the department or with the year in two digits.
+        ("nasz znak: gk.6730.123.2024.ab", "nasz znak: <ZNAK_SPRAWY_1>"),
+        ("Wasz znak: 6730.123.24", "Wasz znak: <ZNAK_SPRAWY_1>"),
+    ],
+)
+def test_case_reference_is_masked(text, expected):
+    assert masked(text, {"CASE_REFERENCE"}) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Dz.U.2024.1234 oraz Dz.U.2023.1234.5",
+        "IBAN PL61.1090.1014.0000.0712.1981.2874",
+        "Terminy 15.03.2024, 1.2.2024 i znak: 1.2.2024.",
+        "Adres 192.168.1.1, wersja v1.2345.12.2024, ISO 9001:2015.",
+        "Prokuratura PR 1 Ds. 1234.2024.",
+        "NIP 5260000005, kwota 1.234,56 zł.",
+        "Sprawa gk.6730.123.2024 bez etykiety.",  # in lowercase only after its label
+    ],
+)
+def test_case_reference_lookalikes_are_not_masked(text):
+    assert masked(text, {"CASE_REFERENCE"}) == text
+
+
+def test_a_case_reference_keeps_one_token_wherever_it_appears():
+    text = "Znak sprawy: GK.6730.123.2024.AB. W sprawie GK.6730.123.2024.AB wydano decyzję."
+    assert masked(text) == (
+        "Znak sprawy: <ZNAK_SPRAWY_1>. W sprawie <ZNAK_SPRAWY_1> wydano decyzję."
+    )
+
+
+def test_coordinates_ksef_numbers_and_case_references_are_masked_by_default():
+    from polanon import DEFAULT_ENABLED
+
+    assert {"COORDINATES", "KSEF", "CASE_REFERENCE"} <= DEFAULT_ENABLED
+    text = (
+        "Pozycja GPS 50.0413, 21.9990, faktura KSeF 5260000005-20250626-0A1B2C3D4E5F-F9, "
+        "znak sprawy GK.6730.123.2024.AB."
+    )
+    result = Anonymizer([RegexGuard()]).anonymize_sync(text)
+    assert result.anonymized == (
+        "Pozycja GPS <GPS_1>, faktura KSeF <KSEF_1>, znak sprawy <ZNAK_SPRAWY_1>."
+    )

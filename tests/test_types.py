@@ -1,3 +1,5 @@
+import pytest
+
 from polanon.types import Span, merge_spans
 
 
@@ -82,6 +84,26 @@ def test_a_string_that_is_not_a_token_has_no_entity_type():
     assert entity_type_for_token("<NIEZNANY_1>") == "UNKNOWN"
 
 
+@pytest.mark.parametrize(
+    ("token", "entity_type"),
+    [
+        ("<OSOBA_1:celownik>", "PERSON"),
+        ("<OSOBA_1:narzednik>", "PERSON"),  # without Polish letters, as restoring reads it
+        ("<OSOBA_1:nazwisko>", "PERSON"),
+        ("<OSOBA_1:nazwisko:celownik>", "PERSON"),
+        ("<KW_2>", "LAND_REGISTER"),
+        ("<OSOBA_1:Kowalski>", "UNKNOWN"),  # a word that names no case is text
+        ("<OSOBA_1:nazwisko:Kowalski>", "UNKNOWN"),
+    ],
+)
+def test_a_token_with_a_case_or_a_surname_part_has_its_persons_type(token, entity_type):
+    """A mapping holds a surname written alone as <OSOBA_1:nazwisko:celownik>; an application that
+    stores each key with its type got UNKNOWN for it, and lost it when it erased the person."""
+    from polanon.policy import entity_type_for_token
+
+    assert entity_type_for_token(token) == entity_type
+
+
 def test_the_facade_sweeps_a_restored_answer():
     from polanon import Anonymizer, RegexGuard
     from polanon.policy import ENTITY_TYPES
@@ -132,6 +154,18 @@ def test_a_stored_list_of_types_keeps_only_real_ones():
     from polanon.policy import enabled_entities
 
     assert enabled_entities("PESEL, EMAIL,,PERSONS ,IBAN") == {"PESEL", "EMAIL", "IBAN"}
+
+
+def test_a_type_is_named_as_itself_or_as_its_tokens_label_in_any_case():
+    from polanon.policy import entity_type_named
+
+    assert entity_type_named("COORDINATES") == "COORDINATES"
+    assert entity_type_named(" gps ") == "COORDINATES"
+    assert entity_type_named("Osoba") == "PERSON"
+    assert entity_type_named("znak_sprawy") == "CASE_REFERENCE"
+    assert entity_type_named("pesel") == "PESEL"
+    with pytest.raises(ValueError, match=r"^'GSP' is no entity type; .* COORDINATES \(GPS\), "):
+        entity_type_named("GSP")
 
 
 def _people(text, *names):

@@ -38,6 +38,12 @@ ENTITY_TYPES: dict[str, str] = {
     "TAX_ID": "NR_PODATKOWY",  # a foreign VAT or tax number; Polish ones are NIP
     "COMPANY_ID": "NR_REJESTROWY",  # a foreign company register number; Polish ones are KRS/REGON
     "BANK_ACCOUNT": "KONTO",  # an account number that is not an IBAN: Bankgiro, sort code, ...
+    "LAND_REGISTER": "KW",  # a land register (księga wieczysta) number
+    "PARCEL": "DZIALKA",  # a land parcel's number after its label, or its full TERYT identifier
+    "CASE_NUMBER": "SYGNATURA",  # a court, bailiff's, prosecutor's or notarial case number
+    "COORDINATES": "GPS",  # a point's latitude and longitude, to a hundred metres or closer
+    "KSEF": "KSEF",  # an invoice's number in the National e-Invoice System (KSeF)
+    "CASE_REFERENCE": "ZNAK_SPRAWY",  # an office's case reference (znak sprawy), JRWA-shaped
     "OTHER": "INNE",  # only produced by the stage-2 judge, for context that identifies someone
 }
 
@@ -58,10 +64,19 @@ def check_mode(mode: str) -> None:
 #: Matches a complete token and captures its label and number.
 TOKEN_PATTERN = r"<(?P<label>[A-Z_]+)_(?P<n>\d+)>"  # noqa: S105 - a regex, not a secret
 
+#: The word after a person's token that makes it the surname alone: ``<OSOBA_1:nazwisko>``.
+SURNAME = "nazwisko"
+
 #: Matches a token with or without a grammatical case after a colon, ``<OSOBA_1:celownik>``, and
 #: captures the case too. Masked text holds such a token where a person is named in another case
-#: than the form the mapping keeps, and a model may write one in its answer.
-CASED_TOKEN_PATTERN = r"<(?P<label>[A-Z_]+)_(?P<n>\d+)(?::(?P<case>[^\W\d_]+))?>"  # noqa: S105
+#: than the form the mapping keeps, and a model may write one in its answer. A person's surname
+#: written alone takes the person's token with :data:`SURNAME` in `part`, and its case after it if
+#: it needs one: ``<OSOBA_1:nazwisko>``, ``<OSOBA_1:nazwisko:celownik>``.
+CASED_TOKEN_PATTERN = (
+    r"<(?P<label>[A-Z_]+)_(?P<n>\d+)"
+    rf"(?::(?P<part>(?i:{SURNAME})))?"
+    r"(?::(?P<case>[^\W\d_]+))?>"
+)
 
 #: Token label -> canonical entity type, the inverse of :data:`ENTITY_TYPES`.
 LABEL_TO_ENTITY: dict[str, str] = {label: entity for entity, label in ENTITY_TYPES.items()}
@@ -73,10 +88,22 @@ def token_for(entity_type: str, n: int) -> str:
 
 
 def entity_type_for_token(token: str) -> str:
-    """Return the canonical entity type encoded in a token, or ``UNKNOWN``."""
-    match = re.fullmatch(TOKEN_PATTERN, token)
+    """Return the canonical entity type encoded in a token, or ``UNKNOWN``.
+
+    A token with a case, ``<OSOBA_1:celownik>``, and a surname's token, ``<OSOBA_1:nazwisko>`` or
+    ``<OSOBA_1:nazwisko:celownik>``, which a mapping holds as a key, have their person's type, as
+    restoring reads them. A word after the colon that names no case makes the string no token:
+    ``<OSOBA_1:Kowalski>`` is text.
+    """
+    match = re.fullmatch(CASED_TOKEN_PATTERN, token)
     if match is None:
         return "UNKNOWN"
+    if match.group("case") is not None:
+        # Imported here: the inflection module imports what imports this one.
+        from polanon._inflection import case_of
+
+        if case_of(match.group("case")) is None:
+            return "UNKNOWN"
     return LABEL_TO_ENTITY.get(match.group("label"), "UNKNOWN")
 
 
@@ -87,3 +114,27 @@ def enabled_entities(policy_csv: str) -> set[str]:
     ``Anonymizer(enabled=...)``.
     """
     return {e.strip() for e in policy_csv.split(",") if e.strip() in ENTITY_TYPES}
+
+
+#: Every entity type with the label of its tokens where the two differ, as a message lists them.
+_TYPE_NAMES = ", ".join(
+    entity if label == entity else f"{entity} ({label})" for entity, label in ENTITY_TYPES.items()
+)
+
+
+def entity_type_named(name: str) -> str:
+    """Return the entity type `name` stands for: the type itself or the label of its tokens.
+
+    Letter case does not matter, so ``"COORDINATES"``, ``"coordinates"`` and ``"GPS"`` all give
+    ``"COORDINATES"``, as the command line's ``--skip`` takes them.
+
+    Raises:
+        ValueError: for a name that is neither, with every name that is.
+    """
+    wanted = name.strip().upper()
+    entity = wanted if wanted in ENTITY_TYPES else LABEL_TO_ENTITY.get(wanted)
+    if entity is None:
+        raise ValueError(
+            f"{name!r} is no entity type; the types, with their tokens' labels, are {_TYPE_NAMES}"
+        )
+    return entity

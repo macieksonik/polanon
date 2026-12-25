@@ -146,6 +146,56 @@ def is_valid_plate(s: str) -> bool:
     return any(c.isdigit() for c in tail)
 
 
+#: The value of each character of a land register number for its check digit: the digits their
+#: own, then X, then the letters of the court codes in order, Q and V left out.
+_LAND_REGISTER_VALUES = {char: n for n, char in enumerate("0123456789XABCDEFGHIJKLMNOPRSTUWYZ")}
+
+
+def is_valid_land_register(s: str) -> bool:
+    """Return True for a land register (księga wieczysta) number whose check digit is right.
+
+    The number is the four-character code of the court's land register division (two letters, a
+    digit, a letter), eight digits and a check digit: "WA1M/00012345/6" in shape. Each of the
+    first twelve characters is weighted 1, 3, 7 in turn, and the sum modulo 10 is the check digit.
+    Spaces around the slashes and letter case are ignored.
+    """
+    compact = re.sub(r"\s", "", s).upper()
+    match = re.fullmatch(r"([A-Z]{2}\d[A-Z])/(\d{8})/(\d)", compact)
+    if match is None:
+        return False
+    characters = match.group(1) + match.group(2)
+    if any(char not in _LAND_REGISTER_VALUES for char in characters):
+        return False
+    total = sum(_LAND_REGISTER_VALUES[char] * (1, 3, 7)[n % 3] for n, char in enumerate(characters))
+    return total % 10 == int(match.group(3))
+
+
+def _crc8(data: bytes) -> int:
+    """Return the CRC-8 of `data` with the polynomial 0x07 and the initial value 0x00."""
+    crc = 0
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x07) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
+    return crc
+
+
+def is_valid_ksef(s: str) -> bool:
+    """Return True for a KSeF invoice number whose checksum is right.
+
+    The National e-Invoice System (KSeF) numbers every invoice it takes in with the seller's NIP,
+    the day it took the invoice in, twelve hexadecimal characters and a checksum of two more:
+    "5260000005-20250626-0A1B2C3D4E5F-F9", always 35 characters. The checksum is the CRC-8 of the
+    first 32 characters, dashes included, with the polynomial 0x07 and the initial value 0x00,
+    written as two hexadecimal digits, as the Ministry of Finance's documentation of the number
+    describes it. Letter case is ignored.
+    """
+    compact = s.strip().upper()
+    if not re.fullmatch(r"\d{10}-\d{8}-[0-9A-F]{12}-[0-9A-F]{2}", compact):
+        return False
+    return f"{_crc8(compact[:32].encode('ascii')):02X}" == compact[33:]
+
+
 #: Short Polish words that stand between a registration label and a year or an amount:
 #: "Rejestracja od 2025 roku", "Tablica na 2024 rok". "po" is left out, because PO is Poznań.
 _NOT_A_PLATE_AREA = frozenset({"na", "do", "od", "za", "we", "ze", "ku"})
@@ -167,6 +217,12 @@ def _is_plate_value(value: str) -> bool:
     return not (letters in _NOT_A_PLATE_AREA and value[len(letters) :].strip().isdigit())
 
 
+#: Polish month names in the genitive, as they appear in written dates.
+_MONTHS = (
+    "stycznia|lutego|marca|kwietnia|maja|czerwca|lipca|sierpnia|września|"
+    "wrzesnia|października|pazdziernika|listopada|grudnia"
+)
+
 #: Street prefixes that introduce a Polish address. In prose the word is mostly in an oblique case,
 #: "przy ulicy Długiej 5", "na placu Wolności 2", which the nominative alone let through whole.
 _STREET = (
@@ -176,14 +232,33 @@ _STREET = (
     # "Nabrzeże Wieleckie 5", "Trakt Lubelski 120", "Pasaż Grunwaldzki 3", "bulw. Filadelfijski".
     r"|bulw|bulwar\w*|wybrze[żz]\w*|nabrze[żz]\w*|trak(?:t\w*|cie)|pasa[żz]\w*|zau[łl]\w*)"
 )
+#: What a number with a dot counts in a street's name: a military unit, with its adjective if
+#: any, or a month: "83. Pułku Strzelców", "Żołnierzy 8. Dywizji", "Rondo 58. Lotniczego Pułku
+#: Szkolnego", "Ofiar 13. Grudnia". These are the words GUS's TERYT register has there.
+_COUNTED_BY_A_NAME = (
+    r"(?:[A-ZŁŚŻŹĆÓĄĘŃ]\w*(?i:ego|ej)\s+)?"
+    r"(?i:pułk\w*|dywizj\w+|batalion\w*|brygad\w+|armii|korpus\w*|eskadr\w+|kompanii"
+    rf"|szwadron\w*|{_MONTHS})\b"
+)
 #: A name component: a capitalised word (Roman numerals such as "II" included), in quotes as in
 #: skwer im. "Solidarności", a leading day number as in "3 Maja", or a number the name counts
 #: by: "1000-lecia", "10-go Pułku", "83. Pułku". A separate Roman-numeral branch matched "I" a
 #: second way, and on OCR output with a run of "I" tokens the failed match backtracked through
 #: 2^n combinations.
+#:
+#: A number with a dot is part of the name only before a word such a number counts. Before any
+#: capitalised word it was far more often the house number that ends a sentence: "mieszkam przy
+#: ul. Lipowej 5. Od 5 lat pracuję" was read as a street named "Lipowej 5. Od" with the house
+#: number 5, and the start of the next sentence was masked with the address.
+#:
+#: A day number that ends its line is held to the same words. "ul. Lipowa 5" with "Od 2019 roku"
+#: or "PESEL 44051401359" on the next line was a street named "Lipowa 5 Od" or "Lipowa 5 PESEL",
+#: and the number after it its house number. A name broken after its number still reads on:
+#: "ul. Konstytucji 3" and "Maja 5" on the next line.
 _NAME_PART = (
-    r"(?:[\"„“]?[A-ZŁŚŻŹĆÓĄĘŃ][\w'\u2019-]*[\"”]?|\d{1,2}(?=\s+[A-ZŁŚŻŹĆÓĄĘŃ])"
-    r"|\d{1,4}-(?:lecia|lecie|go|ej|ego|tej|ty|ci|ym)\b|\d{1,3}\.(?=\s+[A-ZŁŚŻŹĆÓĄĘŃ]))"
+    r"(?:[\"„“]?[A-ZŁŚŻŹĆÓĄĘŃ][\w'\u2019-]*[\"”]?"
+    rf"|\d{{1,2}}(?=[ \t]+[A-ZŁŚŻŹĆÓĄĘŃ]|\s+{_COUNTED_BY_A_NAME})"
+    rf"|\d{{1,4}}-(?:lecia|lecie|go|ej|ego|tej|ty|ci|ym)\b|\d{{1,3}}\.(?=\s+{_COUNTED_BY_A_NAME}))"
 )
 #: An abbreviated title in front of the patron's name, or an initial: "ul. gen. Andersa", "al.
 #: Kard. Wyszyńskiego", "ul. inż. Bohdana Łozińskiego", "ul. A. Słonimskiego".
@@ -255,11 +330,13 @@ ADDRESS_BEFORE_TOWN_PATTERN = re.compile(
 )
 #: A street and its house number in fields of their own, as a form or a CRM export writes them:
 #: "Ulica: Kwiatowa", "Numer domu: 8A", "house number: 5". The colon makes it a field; without
-#: one, "ulica handlowa nr 1" or "numer domu 5 osób" is a sentence.
+#: one, "ulica handlowa nr 1" or "numer domu 5 osób" is a sentence. A form with no field for the
+#: number has it after the street, "Ulica: Kwiatowa 8A", and it is read with the street.
 ADDRESS_STREET_FIELD_PATTERN = re.compile(
     r"(?<![\w.])(?i:ulica|street)[ \t]*:[ \t]*"
     rf"(?P<value>{_NAME_PART}"
-    rf"(?:[ \t]+(?:{_NAME_PART}|{_TITLE}|{_STREET_LINKS})){{0,{_STREET_WORDS - 1}}})"
+    rf"(?:[ \t]+(?:{_NAME_PART}|{_TITLE}|{_STREET_LINKS})){{0,{_STREET_WORDS - 1}}}"
+    rf"(?:[ \t]+(?:{_HOUSE_NR}[ \t]*)?{_SHORT_HOUSE}(?![\w]|[.,:/-]\d))?)"
 )
 ADDRESS_NUMBER_FIELD_PATTERN = re.compile(
     r"(?<![\w.])(?i:(?:nr|numer)\.?[ \t]+(?:domu|budynku|lokalu|mieszkania)"
@@ -374,12 +451,6 @@ IPV6_PATTERN = re.compile(
     r"(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9A-Fa-f]{0,4})(?![0-9A-Za-z:.])"
 )
 
-#: Polish month names in the genitive, as they appear in written dates.
-_MONTHS = (
-    "stycznia|lutego|marca|kwietnia|maja|czerwca|lipca|sierpnia|września|"
-    "wrzesnia|października|pazdziernika|listopada|grudnia"
-)
-
 #: English month names and their abbreviations, for dates in a CV or a form written in English.
 _EN_MONTHS = (
     "january|february|march|april|may|june|july|august|september|october|november|december"
@@ -479,6 +550,252 @@ _PLATE_LABEL = (
     r"|tablic\w*(?:\s+rejestracyjn\w*)?"
     r"|rejestracj\w*)"
     r"(?:\s+(?:pojazdu|samochodu|auta|motocykla|przyczepy))?"
+)
+
+#: A land register number in its electronic form, the slashes perhaps spaced: "WA1M/00012345/6".
+_LAND_REGISTER_VALUE = r"[A-Za-z]{2}\d[A-Za-z]\s?/\s?\d{8}\s?/\s?\d"
+#: Words that end right before a land register number: "KW", "nr KW:", "księga wieczysta nr",
+#: "w księdze wieczystej KW o numerze".
+_LAND_REGISTER_LABEL = (
+    r"(?i:(?:\b(?:nr|numer)\.?\s+)?(?:\bKW\b|\bksi[ęe]g\w*\s+wieczyst\w*)"
+    r"(?:\s+(?:KW|nr|numer\w*|o\s+numerze)\.?)*)\s*[:-]?\s*"
+)
+
+#: One parcel number: the parcel and its divisions, "123", "123/4" or "123/4/2". Not the start of
+#: a date or an amount: "15.03.2024" after a list of parcels is no parcel.
+_PARCEL_NUMBER = r"\d+(?:/\d+)*(?![\d/]|[.,]\d)"
+#: What joins the numbers of a list, in capitals too: "12/3, 12/4 i 15/1", "12/3 ORAZ 12/4",
+#: "między działkami 12/3 a 12/4".
+_PARCEL_JOINT = r"\s*(?:[,;]|\b(?i:i|oraz|a)\b)\s*"
+#: A list of parcel numbers, the word for a number perhaps said again: "12/3, 12/4 i 15/1",
+#: "12/3, nr 12/4 i nr 15/1".
+_PARCEL_LIST = rf"{_PARCEL_NUMBER}(?:{_PARCEL_JOINT}(?:(?i:nr)\.?\s*)?{_PARCEL_NUMBER})*"
+#: A parcel number with a slash and a list of them, for where no word for a number stands.
+_SLASHED_PARCEL = r"\d+/\d+(?:/\d+)*(?![\d/]|[.,]\d)"
+_SLASHED_PARCEL_LIST = rf"{_SLASHED_PARCEL}(?:{_PARCEL_JOINT}{_SLASHED_PARCEL})*"
+#: The word "działka" in every case and number, with or without its Polish letter: "działka",
+#: "działki", "działkę", "działkami", and the two forms where no "k" follows the "ł", "działce"
+#: (dative and locative, "na działce") and "działek" (genitive plural, "sprzedaż działek").
+_PARCEL_NAME = r"dzia[łl](?:k\w*|ce|ek)"
+#: The register a parcel's number is kept in, cut short as it is next to "dz.": "ew.", "ewid.",
+#: "geod.".
+_PARCEL_REGISTER_SHORT = r"(?:(?:ew(?:id)?|geod)\.\s*)?"
+#: The same written out too, next to "działka" or to the word for a number: "ewidencyjna",
+#: "o numerze ewidencyjnym", "numer geodezyjny", "nr ew.".
+_PARCEL_REGISTER = r"(?:ewidencyjn\w*|geodezyjn\w*|(?:ew(?:id)?|geod)\.)"
+#: Words describing a parcel between its name and its number: "działka gruntu", "ewidencyjna",
+#: "niezabudowana", "sąsiednia", "ew.".
+_PARCEL_KIND = (
+    r"(?:\s+(?:gruntu|gruntow\w*|budowlan\w*|roln\w*|le[śs]n\w*|(?:nie)?zabudowan\w*"
+    r"|(?:nie)?uzbrojon\w*|drogow\w*|inwestycyjn\w*|us[łl]ugow\w*|przemys[łl]ow\w*"
+    r"|rekreacyjn\w*|letniskow\w*|siedliskow\w*|ogrodow\w*|gminn\w*|wydzielon\w*"
+    rf"|s[ąa]siedni\w*|przyleg[łl]\w*|{_PARCEL_REGISTER}))*"
+)
+#: Words that end right before a parcel's number, after a colon or a bracket too: "nr", "numer",
+#: "o numerze", "oznaczona numerem", "oznaczona w ewidencji gruntów numerem", "ozn. nr", "(nr",
+#: and the register after them: "o numerze ewidencyjnym", "nr ew.", "nr geod.".
+_PARCEL_NUMBER_WORD = (
+    r"(?:\s*:)?\s+\(?(?:o\s+)?(?:"
+    r"(?:oznaczon\w*(?:\s+w\s+ewidencji\s+grunt[óo]w(?:\s+i\s+budynk[óo]w)?)?\s+|ozn\.\s*)?"
+    rf"(?:nr|numer\w*)\.?(?:\s+{_PARCEL_REGISTER})?"
+    r"|ozn\.)"
+)
+#: A parcel's number after the word "działka" and the word for a number, or right after
+#: "działka" or its colon when the number has a slash: "działka nr 123", "działki ewidencyjne nr
+#: 12/3, 12/4", "na działce 123/4", "na działkach 12/3 i 12/4", "Działka: 123/4". The word alone
+#: is also a share or a field of work, so a bare number after it, often its area ("działka 1200
+#: m2") or a count ("z działek 12 sprzedano"), is no parcel's. See _locate_parcels for the numbers
+#: with a slash that are none either.
+_PARCEL_AFTER_NAME = (
+    rf"(?i:\b{_PARCEL_NAME}{_PARCEL_KIND})"
+    rf"(?:(?i:{_PARCEL_NUMBER_WORD})\s*:?\s*(?P<value>{_PARCEL_LIST})"
+    rf"|(?:\s*:\s*|\s+)(?P<slashed>{_SLASHED_PARCEL_LIST}))"
+)
+#: The abbreviation and the reversed order: "dz. nr 123/4", "dz. ew. 12/3", "dz. nr ewid. 123/4",
+#: "dz nr 123/4", where the missing dot needs the "nr", "nr działki 45/6", "numery działek 45/6 i
+#: 45/7", "numer ewidencyjny działki: 245".
+_PARCEL_AFTER_ABBREVIATION = (
+    r"(?i:"
+    rf"\bdz\.\s*{_PARCEL_REGISTER_SHORT}(?:(?:o\s+)?nr\.?\s*)?{_PARCEL_REGISTER_SHORT}"
+    rf"|\bdz\s+{_PARCEL_REGISTER_SHORT}nr\.?\s*{_PARCEL_REGISTER_SHORT}"
+    rf"|\b(?:nr|numer\w*)\.?(?:\s+{_PARCEL_REGISTER})?\s+{_PARCEL_NAME}{_PARCEL_KIND}\s*"
+    r")"
+    rf":?\s*(?P<value>{_PARCEL_LIST})"
+)
+#: A parcel's full identifier from the land and building register: the TERYT code of the
+#: municipality, the precinct's number, an optional map sheet and the parcel's number:
+#: "146501_8.0101.123/4", "146501_8.0101.AR_12.123/4".
+_PARCEL_IDENTIFIER = r"(?<![\w.])\d{6}_\d\.\d{4}(?:\.AR_\d+)?\.\d+(?:/\d+)*(?![\w/])"
+
+#: A case's number and year: "1234/25", "12/2024". Not the start of a date or of a longer number.
+_CASE_TAIL = r"\d{1,6}/\d{2}(?:\d{2})?(?![\d/]|[.,]\d)"
+#: A repertory's symbol: "C", "Ca", "AKa", "GNc", "Nc-e", "Km", and an administrative court's
+#: seat after a slash: "SA/Wa".
+_CASE_REPERTORY = r"[A-Z][A-Za-z]{0,4}(?:-[a-z]{1,3})?(?:/[A-Z][a-z]{1,2})?\.?"
+#: A court case number: the department's Roman numeral, the repertory and the number with its
+#: year: "I C 1234/25", "II AKa 12/24", "XII GC 456/2024", "I Nc-e 1234/25", "II SA/Wa 123/23".
+#: The numeral is what tells it from an abbreviation followed by a fraction.
+_COURT_CASE = rf"\b[IVX]{{1,5}}\s+{_CASE_REPERTORY}\s*{_CASE_TAIL}"
+#: A prosecutor's case number, with the office, its department, the repertory and number.year:
+#: "PR 1 Ds. 1234.2024", "PO V Ds 12.2023".
+_PROSECUTOR_CASE = (
+    r"\bP[ORK]\s+(?:\d{1,2}|[IVX]{1,5})\s+[A-Z][A-Za-z]{0,3}\.?\s*\d{1,6}\.\d{4}(?!\d|[.,]\d)"
+)
+#: Words that end right before a case number: "sygn. akt", "sygnatura akt:", "syg.", "pod
+#: sygnaturą", "nr akt".
+_CASE_LABEL = (
+    r"(?i:\bsyg(?:n|natur\w*)?\.?(?:\s+akt)?(?:\s+(?:sprawy|post[ęe]powania))?"
+    r"(?:\s+(?:nr|numer))?|\bnr\s+akt)\.?\s*[:-]?\s*"
+)
+#: After its label a case number needs no Roman numeral: a bailiff's "Km 123/24", a
+#: Constitutional Tribunal's "K 12/23", an electronic writ's "Nc-e 1234/25".
+_LABELLED_CASE = rf"(?:[IVX]{{1,5}}\s+)?{_CASE_REPERTORY}\s*{_CASE_TAIL}"
+#: A bailiff's registers, as the Minister of Justice's regulation on bailiffs' offices names
+#: them: "Km" for most cases, "Kmp" for recurring payments such as maintenance, "Kms" for court
+#: fees, "GKm" for titles from commercial courts, "Kmn" for acts other than enforcement, and
+#: "Kmo", the journal of the other letters. The letters after the first are written in either
+#: case: "KM", "KmP", "GKM".
+_BAILIFF_REPERTORY = r"(?:K[Mm][PpSsNnOo]?|G[Kk][Mm])"
+#: A bailiff's case number needs no label: its register tells it, "egzekucję w sprawie Km
+#: 1532/23", "sprawa egzekucyjna KM 1532/23", "Kmp 12/20". The register starts with a capital,
+#: since "km" is a kilometre, and stands on the number's line. A number right before it makes it
+#: a unit: "150 KM" is a car's power and "15 Km" a distance, so "150 KM 03/2021" is a power and
+#: the month a car was registered. The end of a line is no number's end: a letter's date may
+#: stand on the line above its case number.
+_BAILIFF_CASE = rf"\b(?<!\d[ \t\u00a0]){_BAILIFF_REPERTORY}\.?[ \t\u00a0]*{_CASE_TAIL}"
+#: Words that end right before a bailiff's case number written in lowercase, as a chat writes
+#: it: "sygn. km 1532/23", "w sprawie km 1532/23", "sprawa egzekucyjna nr kmp 12/20", "egzekucja
+#: km 1532/23", "komornik km 1532/23". Without them "km 12/24" is a kilometre.
+_BAILIFF_LABEL = (
+    rf"(?:{_CASE_LABEL}|(?i:\b(?:spraw(?:ie|ach|om|[ayęeą])?|egzekuc\w*|komorni(?:k|cz)\w*)\b"
+    r"(?:\s+(?:egzekucyjn\w*|komornicz\w*))?(?:\s+(?:nr|numer)\b\.?)?)\s*[:-]?\s*)"
+)
+_LABELLED_BAILIFF_CASE = (
+    rf"{_BAILIFF_LABEL}(?P<value>(?i:{_BAILIFF_REPERTORY})\.?[ \t\u00a0]*{_CASE_TAIL})"
+)
+#: A notarial deed's number in the notary's repertory A: "Repertorium A nr 1234/2024", "Rep. A
+#: 1234/2024".
+_NOTARIAL_DEED = r"(?i:\brep(?:ertorium)?\.?\s*A)\s*(?i:nr|numer)?\.?\s*(?P<value>\d{1,6}/\d{4})"
+
+#: A degree to the third decimal or finer, a point to a hundred metres or closer: a house. A
+#: sign, the typographic minus too, may stand before it, and a degree sign after it.
+_DECIMAL_DEGREE = r"[-+\u2212]?\d{1,3}\.\d{3,15}(?:\s?[°º˚])?"
+#: The same with a Polish decimal comma, taken after a label only: "50,0413 21,9990" is also two
+#: amounts.
+_DECIMAL_DEGREE_ANY = r"[-+\u2212]?\d{1,3}[.,]\d{3,15}(?:\s?[°º˚])?"
+#: Degrees, minutes and seconds, "50°02'28.7\"", or degrees and decimal minutes, "50°02.478'", as
+#: a GPS receiver shows them, each a point to a few dozen metres. Degrees and minutes alone,
+#: "50°02'", are a point to two kilometres, no closer than its town.
+_ARC = (
+    r"\d{1,3}\s?[°º˚]\s?\d{1,2}"
+    r"(?:\s?['\u2032\u2019]\s?\d{1,2}(?:[.,]\d{1,6})?\s?(?:[\"\u2033\u201d]|''|\u2032\u2032)"
+    r"|[.,]\d{1,6}\s?['\u2032\u2019])"
+)
+
+
+def _with_hemisphere(name: str, angle: str) -> str:
+    """Return a pattern for one coordinate, with its hemisphere's letter before or after it."""
+    return (
+        rf"(?:(?<![^\W\d_])(?P<{name}_before>[NSEW])\s?)?(?P<{name}>{angle})"
+        rf"(?:\s?(?P<{name}_after>[NSEW])(?![^\W\d_]))?"
+    )
+
+
+#: A latitude and a longitude in decimal degrees: "50.0413, 21.9990", "50.0413N 21.9990E",
+#: "-33.8688, 151.2093". See _locate_coordinates.
+COORDINATE_PAIR_PATTERN = re.compile(
+    r"(?<![\w.+\u2212-])"
+    + _with_hemisphere("lat", _DECIMAL_DEGREE)
+    + r"(?P<sep>\s?[,;]\s?|[ \t]{1,3})"
+    + _with_hemisphere("lon", _DECIMAL_DEGREE)
+    + r"(?![\w°º˚]|[.,]\d)"
+)
+#: The same in degrees, minutes and seconds: "50°02'28.7\"N 21°59'56.4\"E", "N 50°02.478'
+#: E 021°59.940'".
+ARC_COORDINATE_PAIR_PATTERN = re.compile(
+    r"(?<![\w.,])"
+    + _with_hemisphere("lat", _ARC)
+    + r"\s?[,;]?\s{0,3}"
+    + _with_hemisphere("lon", _ARC)
+    + r"(?![\w]|[.,]\d)"
+)
+#: Words that end right before a point's coordinates: "GPS:", "współrzędne geograficzne",
+#: "lokalizacja (WGS84):", "lat/lng". "lat" alone is the Polish for "years": "67 lat".
+_COORDINATES_LABEL = (
+    r"(?i:\b(?:gps|wsp[óo][łl]rz[ęe]dn\w*|koordynat\w*|lokalizacj\w*"
+    r"|lat\s*[/,]\s*(?:lng|lon|long)|coordinates|coords)\b"
+    r"(?:\s*\(?(?:gps|wgs\s?-?84|geograficzn\w*|geogr\.)\)?)*)"
+    r"\s*(?:[:=]|-(?!\d))?\s*[(\[]?\s*"
+)
+#: After its label a pair may take a Polish decimal comma, and only a space between its numbers:
+#: "współrzędne: 50,0413 21,9990".
+LABELLED_COORDINATES_PATTERN = re.compile(
+    _COORDINATES_LABEL
+    + r"(?P<value>"
+    + _with_hemisphere("lat", _DECIMAL_DEGREE_ANY)
+    + r"(?P<sep>\s?[,;/]\s?|\s{1,3})"
+    + _with_hemisphere("lon", _DECIMAL_DEGREE_ANY)
+    + r")(?![\w°º˚]|[.,]\d)"
+)
+#: The key of a latitude or a longitude, as JSON, a query string or a sentence names it: "lat",
+#: "latitude", "szerokość geograficzna"; "lng", "lon", "longitude", "długość geograficzna". Alone,
+#: "szerokość" and "długość" are a width and a length.
+_COORDINATE_KEY = (
+    r"(?<![^\W\d_])(?:latitude|lat|longitude|long|lng|lon)(?![^\W\d_])"
+    r"|\bszeroko\w*\s+geogr(?:aficzn\w*|\.)|\bd[łl]ugo\w*\s+geogr(?:aficzn\w*|\.)"
+)
+#: A latitude and a longitude under keys of their own, in either order: "lat": 50.0413, "lng":
+#: 21.9990, as a smart home's or a weather service's JSON gives a place.
+KEYED_COORDINATES_PATTERN = re.compile(
+    rf"(?i:(?P<first_key>{_COORDINATE_KEY}))[\"']?\s*[:=]?\s*[\"']?"
+    r"(?P<first>[-+\u2212]?\d{1,3}[.,]\d{3,15})(?!\d)[\"']?\s*[,;&]?\s*[\"']?"
+    rf"(?i:(?P<second_key>{_COORDINATE_KEY}))[\"']?\s*[:=]?\s*[\"']?"
+    r"(?P<second>[-+\u2212]?\d{1,3}[.,]\d{3,15})(?![\w]|[.,]\d)"
+)
+#: Coordinates in a map's link: "maps?q=50.0413,21.9990", "@50.0413,21.9990,17z",
+#: "!3d50.0413!4d21.9990", "?mlat=50.0413&mlon=21.9990", "#map=17/50.0413/21.9990".
+MAP_LINK_COORDINATES_PATTERN = re.compile(
+    r"(?:@|[?&;][\w.-]{1,20}=(?:loc:)?|!3d|#map=\d{1,2}/)"
+    r"(?P<value>(?P<lat>[-+]?\d{1,3}\.\d{3,15})"
+    r"(?:,|%2C|!4d|/|~|&(?:amp;)?mlon=)(?:\+|%20)?"
+    r"(?P<lon>[-+]?\d{1,3}\.\d{3,15}))(?![\d.])"
+)
+
+#: A KSeF invoice number: the seller's NIP, the day KSeF took the invoice in, twelve hexadecimal
+#: characters and two of a checksum, "5260000005-20250626-0A1B2C3D4E5F-F9".
+_KSEF_VALUE = r"\d{10}-20\d\d(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])-(?i:[0-9A-F]{12}-[0-9A-F]{2})"
+#: Words that end right before a KSeF number: "KSeF", "numer KSeF:", "nr KSeF faktury".
+_KSEF_LABEL = r"(?i:\bKSeF\b(?:\s+(?:nr|numer\w*|no|number|id|faktury))*\.?)\s*[:#-]?\s*"
+
+#: Letters of a department's symbol, the Polish ones included.
+_UPPER = "A-ZĄĆĘŁŃÓŚŹŻ"
+_LETTER = "A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż"
+#: One part of a department's symbol: "GK", "OR", "GKiN", "WK-II", "B-ZP", "KDIB1-3".
+_DEPARTMENT_PART = rf"[{_UPPER}][{_LETTER}0-9]{{0,9}}(?:-[{_LETTER}0-9]{{1,10}}){{0,3}}"
+#: The symbol of an office's department, with a tax office's code in front, "1471-SPV", or the
+#: symbols of the units above it, "WSO.ZP".
+_DEPARTMENT = rf"(?:\d{{4}}-)?{_DEPARTMENT_PART}(?:\.{_DEPARTMENT_PART}){{0,2}}"
+#: What may follow the year: the number of the letter in the case and the initials of the clerk
+#: who handles it, ".1.AB", ".MKo", which start with a capital, so a file's ".pdf" stays. A number
+#: that goes on is no reference: "PL61.1090.1014.2024.0712" is an account.
+_CASE_REFERENCE_END = rf"(?:\.\d{{1,3}})?(?:\.[{_UPPER}][{_LETTER}]{{0,3}})?(?![^\W_]|/|[.-]\d)"
+#: An office's case reference (znak sprawy) in the shape the uniform filing plan (JRWA) gives
+#: it: the department's symbol, the class of the matter, of three or four digits, the case's
+#: number in that class and the year, "GK.6730.123.2024.AB", "OR.0012.3.2024", "ZP.271.1.2024".
+#: A file's name may glue it to a word with "_": "Decyzja_GK.6730.123.2024.pdf".
+_CASE_REFERENCE = (
+    rf"(?<![^\W_])(?<![.-]){_DEPARTMENT}\.\d{{3,4}}\.\d{{1,6}}\.(?:19|20)\d\d{_CASE_REFERENCE_END}"
+)
+#: Words that end right before a case reference: "znak sprawy:", "nasz znak:", "wasz znak", "o
+#: znaku", "znak pisma".
+_CASE_REFERENCE_LABEL = (
+    r"(?i:\b(?:(?:nasz|wasz|pana|pani|państwa)\s+)?znak(?:u|iem)?"
+    r"(?:\s+(?:sprawy|pisma|akt))?)\s*[:-]?\s*"
+)
+#: After its label a case reference may be in lowercase, its initials too, lack its department's
+#: symbol or end in a year of two digits: "znak: gk.6730.123.2024.ab", "znak sprawy: 6730.123.24".
+_LABELLED_CASE_REFERENCE = (
+    rf"(?i:(?:{_DEPARTMENT}\.\d{{2,4}}|\d{{3,4}})\.\d{{1,6}}\.(?:19|20)?\d\d{_CASE_REFERENCE_END})"
 )
 
 
@@ -630,6 +947,57 @@ PATTERNS: list[Rule] = [
             rf"(?i:\b{_PLATE_LABEL})[:\s]\s*(?P<value>[A-Za-z]{{2,3}} ?[A-Za-z0-9]{{4,5}})\b"
         ),
         _is_plate_value,
+    ),
+    # A land register number carries a check digit, so it is found anywhere. After its name the
+    # shape is enough: a number copied with a wrong check digit still points at the property.
+    (
+        "LAND_REGISTER",
+        re.compile(rf"(?<![\w/])(?:{_LAND_REGISTER_VALUE})(?![\w/])"),
+        is_valid_land_register,
+    ),
+    (
+        "LAND_REGISTER",
+        re.compile(rf"{_LAND_REGISTER_LABEL}(?P<value>{_LAND_REGISTER_VALUE})(?![\w/])"),
+        None,
+    ),
+    # A register kept before the electronic one has a plain number. Only the words "księga
+    # wieczysta" and a number word make it one: "KW nr 1234" is also a cash voucher.
+    (
+        "LAND_REGISTER",
+        re.compile(
+            r"(?i:\bksi[ęe]g\w*\s+wieczyst\w*(?:\s+KW)?\s+(?:nr|numer\w*|o\s+numerze)\.?)"
+            r"\s*:?\s*(?P<value>\d{3,8})(?![\w/]|[.,]\d)"
+        ),
+        None,
+    ),
+    ("PARCEL", re.compile(_PARCEL_AFTER_NAME), None),  # see _LOCATORS
+    ("PARCEL", re.compile(_PARCEL_AFTER_ABBREVIATION), None),  # see _LOCATORS
+    ("PARCEL", re.compile(_PARCEL_IDENTIFIER), None),
+    ("CASE_NUMBER", re.compile(_COURT_CASE), None),
+    ("CASE_NUMBER", re.compile(_PROSECUTOR_CASE), None),
+    ("CASE_NUMBER", re.compile(rf"{_CASE_LABEL}(?P<value>{_LABELLED_CASE})"), None),
+    # A bailiff's register tells its case without "sygn.", which courts and lawyers often leave
+    # out: "w sprawie Km 1532/23". In lowercase only after a word that names a case.
+    ("CASE_NUMBER", re.compile(_BAILIFF_CASE), None),
+    ("CASE_NUMBER", re.compile(_LABELLED_BAILIFF_CASE), None),
+    ("CASE_NUMBER", re.compile(_NOTARIAL_DEED), None),
+    # A point to a hundred metres or closer is a house. See _locate_coordinates.
+    ("COORDINATES", COORDINATE_PAIR_PATTERN, None),
+    ("COORDINATES", ARC_COORDINATE_PAIR_PATTERN, None),
+    ("COORDINATES", LABELLED_COORDINATES_PATTERN, None),
+    ("COORDINATES", KEYED_COORDINATES_PATTERN, None),
+    ("COORDINATES", MAP_LINK_COORDINATES_PATTERN, None),
+    # A KSeF number carries a checksum, so it is found anywhere, a file's name included,
+    # "UPO_5260000005-…-F9.xml"; after its name the shape is enough. The seller's NIP it starts
+    # with is masked with the rest of it, as one value.
+    ("KSEF", re.compile(rf"(?<!\d){_KSEF_VALUE}(?![^\W_])"), is_valid_ksef),
+    ("KSEF", re.compile(rf"{_KSEF_LABEL}(?P<value>{_KSEF_VALUE})(?![^\W_])"), None),
+    # A case reference's full shape is found anywhere; after "znak sprawy" a part of it too.
+    ("CASE_REFERENCE", re.compile(_CASE_REFERENCE), None),
+    (
+        "CASE_REFERENCE",
+        re.compile(rf"{_CASE_REFERENCE_LABEL}(?P<value>{_LABELLED_CASE_REFERENCE})"),
+        None,
     ),
     # Before the DATE rule, so a birth date read by both keeps this type. A deadline identifies
     # nobody, but a birth date next to a name does, so this type stays on where dates are off.
@@ -980,8 +1348,230 @@ def profile_handle(link: str) -> str | None:
     return None if match is None else _handle_of(match)
 
 
+#: One parcel number inside a list of them.
+_ONE_PARCEL = re.compile(r"\d+(?:/\d+)*")
+#: A parcel number without a slash needs this many digits. A value is masked wherever it appears
+#: again, and "działka nr 12" would take every later "12" with it: "12 miesięcy", "12 zł".
+_SHORTEST_PARCEL = 3
+#: A word for a number in a parcel's label: "nr", "numerze", "ozn.".
+_NUMBER_WORD = re.compile(r"\b(?:nr|numer|ozn\.)", re.IGNORECASE)
+#: A date written with slashes, which has the shape of a parcel divided twice: "15/03/2024".
+_SLASH_DATE = re.compile(r"(?:0?[1-9]|[12]\d|3[01])/(?:0?[1-9]|1[0-2])/(?:19|20)\d{2}")
+#: Right after a number, what makes it an area, an amount or a part: "1500 m2", "800 mkw", "250
+#: tys. zł", "100%". "0,5 ha" has a comma and is no parcel's number already. Whole words only:
+#: "102 zlokalizowane" starts with no currency.
+_UNIT_AFTER = re.compile(
+    r"\s?(?:(?:m\s?2|m²|m\^2|m\.?\s?kw|metr\w*|ha|hektar\w*|ar[óo]w"
+    r"|z[łl](?:ot(?:y|e|ych))?|pln|euro?|tys|mln)(?!\w)|%)",
+    re.IGNORECASE,
+)
+#: Right after a number, the next groups of a longer one: "250 000 zł", "600 700 800".
+_GROUPS_AFTER = re.compile(r"(?:[ \xa0]\d{3})+(?!\d)")
+#: A year with the word for it: "2024 r.", "2019 roku". Masked as a parcel, it would take every
+#: mention of that year in the text with it.
+_YEAR_AND_ITS_WORD = re.compile(r"(?:19|20)\d{2}[ \xa0]?(?:r\.|rok\w*)(?!\w)", re.IGNORECASE)
+#: Right after a fraction, what makes it a share or a part of a parcel: "1/2 części", "1/2
+#: udziału", "1/2 działki".
+_SHARE_AFTER = re.compile(r"\s*(?:cz[ęe][śs]ci\b|cz\.|udzia[łl]|dzia[łl]\w)", re.IGNORECASE)
+#: Right before the word "działka", what makes a fraction after it a share: "udział w działce".
+_SHARE_BEFORE = re.compile(r"\budzia[łl]\w*\s+we?\s+$", re.IGNORECASE)
+#: Sayings, when one stands alone after the word: round the clock, "jestem na działce 24/7", and
+#: in halves, "podział działki 50/50".
+_SAYINGS = frozenset({"24/7", "24/7/365", "50/50"})
+
+
+def _locate_parcels(text: str, match: re.Match[str]) -> list[tuple[int, int]]:
+    """Return each parcel number of a list after its label, or a parcel's full identifier.
+
+    "działki nr 12/3, 12/4 i 15" are two parcels and a 15, which, too short to be told from any
+    other number, stays readable. The number a word for a number announces, "nr 123/4", is a
+    parcel's whatever follows it. Every other one, the next ones of its list and a number right
+    after "działka" or "dz.", is also read for what else it may be: "działka nr 123/4, 1500 m2,
+    cena 250 000 zł" names one parcel and "pow. dz. 800 m2" none.
+    """
+    groups = match.re.groupindex
+    if "value" in groups and match.group("value") is not None:
+        first, *rest = _numbers_of(match, "value")
+        numbers = [number for number in rest if _may_be_a_parcel(text, *number)]
+        announced = _NUMBER_WORD.search(text, match.start(), match.start("value")) is not None
+        if announced or _may_be_a_parcel(text, *first):
+            numbers.insert(0, first)
+    elif "slashed" in groups and match.group("slashed") is not None:
+        numbers = _unannounced_parcels(text, match)
+    else:
+        return [match.span()]  # a TERYT identifier
+    return [
+        (start, end)
+        for start, end in numbers
+        if "/" in text[start:end] or end - start >= _SHORTEST_PARCEL
+    ]
+
+
+def _numbers_of(match: re.Match[str], group: str) -> list[tuple[int, int]]:
+    """Return where each number of a matched list of parcels stands in the text."""
+    start = match.start(group)
+    return [
+        (start + number.start(), start + number.end())
+        for number in _ONE_PARCEL.finditer(match.group(group))
+    ]
+
+
+def _unannounced_parcels(text: str, match: re.Match[str]) -> list[tuple[int, int]]:
+    """Return the parcels among the numbers with a slash that stand right after "działka".
+
+    No word says they are the numbers of parcels, and some are not: "jestem na działce 24/7" says
+    for how long and "udział w działce 1/2" how much of it. "Działki 12/3 i 24/7" and "udział w
+    działce 123/4" name parcels.
+    """
+    numbers = _numbers_of(match, "slashed")
+    first = text[slice(*numbers[0])]
+    if len(numbers) == 1 and first in _SAYINGS:
+        return []
+    before = text[max(0, match.start() - _LABEL_REACH) : match.start()]
+    if _is_proper_fraction(first) and _SHARE_BEFORE.search(before) is not None:
+        numbers = numbers[1:]
+    return [number for number in numbers if _may_be_a_parcel(text, *number)]
+
+
+def _may_be_a_parcel(text: str, start: int, end: int) -> bool:
+    """Whether a number no word announces as a parcel's is no area, amount, date or share either.
+
+    "działka nr 123/4, 1500 m2" and "dz. nr 123/4, 250 000 zł" are a parcel and its area or its
+    price, "działki nr 12/3, 2024 r." and "działki nr 12/3, 15/03/2024 r." a parcel and a date,
+    "działka 1/2 ha" a part of a hectare and "działka 12/3, 1/2 udziału w drodze" a parcel and a
+    share. A number with a slash that is no part of a whole stays a parcel's before a unit:
+    "działka 123/4 567 m2".
+    """
+    number = text[start:end]
+    if "/" not in number:
+        return not (
+            _UNIT_AFTER.match(text, end) is not None
+            or _GROUPS_AFTER.match(text, end) is not None
+            or _YEAR_AND_ITS_WORD.match(text, start) is not None
+        )
+    if _SLASH_DATE.fullmatch(number) is not None:
+        return False
+    is_part = _UNIT_AFTER.match(text, end) is not None or _SHARE_AFTER.match(text, end) is not None
+    return not (is_part and _is_proper_fraction(number))
+
+
+def _is_proper_fraction(number: str) -> bool:
+    """Whether a number is a part of a whole, as a share is written: "1/2", "3/4", not "12/3".
+
+    Compared as digits, not as integers: a run of thousands of digits is no integer to Python.
+    """
+    top, _, bottom = number.partition("/")
+    if not bottom.isdigit():
+        return False  # no slash, or more than one
+    top, bottom = top.lstrip("0"), bottom.lstrip("0")
+    return (len(top), top) < (len(bottom), bottom)
+
+
+#: A number of three decimals or more right before a pair, or right after it, and what joins it
+#: to the pair: "0.1234, 0.5678, 0.9012" is a row of measurements, not a point.
+_DECIMAL_BEFORE = re.compile(
+    r"\d[.,]\d{3,}\s*(?P<joint>[,;]|\b(?:i|oraz|lub|albo|and|or)\b)\s*[-+\u2212]?$"
+)
+_DECIMAL_AFTER = re.compile(
+    r"\s*(?P<joint>[,;]|\b(?:i|oraz|lub|albo|and|or)\b)\s*[-+\u2212]?\d{1,3}[.,]\d{3}"
+)
+#: A currency or a multiplier next to a pair: "1.200, 3.400 zł" are two amounts, a dot grouping
+#: their thousands.
+_AMOUNT_AFTER = re.compile(r"\s?(?:z[łl]\w*|pln|eur|usd|gbp|chf|tys\w*|mln|mld)\b|\s?[%€$]", re.I)
+_AMOUNT_BEFORE = re.compile(r"(?:\b(?:z[łl]|pln|eur|usd|gbp|chf)|[€$])\s?:?\s?$", re.I)
+
+
+def _locate_coordinates(text: str, match: re.Match[str]) -> list[tuple[int, int]]:
+    """Return a point's coordinates when they are a latitude and a longitude.
+
+    A latitude is within 90 degrees and a longitude within 180, and a hemisphere's letter says
+    which is which: "21.9990E 50.0413N" is the same point. Without a label, two decimals that
+    stand apart by a space alone are a pair only with a letter or a degree sign, and a pair is no
+    point when it is one of a list of numbers or an amount. Under keys of their own, "lat" and
+    "lng", the two numbers are masked apart, so the keys stay readable.
+    """
+    if "first_key" in match.re.groupindex:
+        first_is_latitude = _is_latitude_key(match.group("first_key"))
+        if first_is_latitude == _is_latitude_key(match.group("second_key")):
+            return []  # two latitudes, or two longitudes
+        latitude, longitude = match.group("first"), match.group("second")
+        if not first_is_latitude:
+            latitude, longitude = longitude, latitude
+        if not _is_a_point(latitude, longitude, ("", "")):
+            return []
+        return [match.span("first"), match.span("second")]
+    letters = (_hemisphere(match, "lat"), _hemisphere(match, "lon"))
+    if not _is_a_point(match.group("lat"), match.group("lon"), letters):
+        return []
+    if match.re is COORDINATE_PAIR_PATTERN and not _stands_as_a_point(text, match, letters):
+        return []
+    if match.re is MAP_LINK_COORDINATES_PATTERN and any(
+        key in text[match.end("lat") : match.start("lon")] for key in "=!"
+    ):
+        return [match.span("lat"), match.span("lon")]  # "mlat=…&mlon=…", "!3d…!4d…"
+    return [match.span("value" if "value" in match.re.groupindex else 0)]
+
+
+def _is_latitude_key(key: str) -> bool:
+    return key.lower().startswith(("lat", "szer"))
+
+
+def _hemisphere(match: re.Match[str], name: str) -> str:
+    """Return the hemisphere's letter written with a coordinate, or "" when none is."""
+    groups = match.groupdict()
+    return groups.get(f"{name}_before") or groups.get(f"{name}_after") or ""
+
+
+def _is_a_point(first: str, second: str, letters: tuple[str, str]) -> bool:
+    """Return whether two coordinates, in the order written, are a latitude and a longitude."""
+    axes = ["" if not letter else "lat" if letter in "NS" else "lon" for letter in letters]
+    if axes[0] and axes[0] == axes[1]:
+        return False  # two latitudes, or two longitudes
+    if axes[0] == "lon" or axes[1] == "lat":
+        first, second = second, first
+    latitude, longitude = _degrees(first), _degrees(second)
+    return latitude is not None and longitude is not None and latitude <= 90 and longitude <= 180
+
+
+def _degrees(written: str) -> float | None:
+    """Return a coordinate's distance from the equator or the meridian in degrees, if it is one.
+
+    Decimal degrees read, "50.0413" or "50,0413°", and so do degrees with minutes and seconds or
+    with decimal minutes, "50°02.478'"; minutes or seconds of 60 or more do not.
+    """
+    numbers = [float(n.replace(",", ".")) for n in re.findall(r"\d+(?:[.,]\d+)?", written)]
+    degrees, minutes, seconds = (*numbers, 0.0, 0.0)[:3]
+    if minutes >= 60 or seconds >= 60:
+        return None
+    return degrees + minutes / 60 + seconds / 3600
+
+
+def _stands_as_a_point(text: str, match: re.Match[str], letters: tuple[str, str]) -> bool:
+    """Return whether a pair of decimals found without a label is a point, not two numbers.
+
+    A hemisphere's letter or a degree sign says it is one. Without either, two numbers apart by
+    a space alone are not, nor is a pair joined to a third number as its two numbers are joined
+    to each other, or by "i" or "oraz": that is a list of numbers. Points joined otherwise stay
+    points: "50.0413, 21.9990; 50.0500, 22.0100" is a route.
+    """
+    if any(letters) or any(sign in match.group() for sign in "°º˚"):
+        return True
+    joint = match.group("sep").strip()
+    if not joint:
+        return False  # "50.0413 21.9990" with nothing to say it is a point
+    between_points = ";" if joint == "," else ","
+    before = text[max(0, match.start() - _LABEL_REACH) : match.start()]
+    after = text[match.end() : match.end() + _LABEL_REACH]
+    for neighbour in (_DECIMAL_BEFORE.search(before), _DECIMAL_AFTER.match(after)):
+        if neighbour is not None and neighbour.group("joint") != between_points:
+            return False
+    return _AMOUNT_AFTER.match(after) is None and _AMOUNT_BEFORE.search(before) is None
+
+
 _LOCATORS: dict[str, Locator] = {
     "ADDRESS": _locate_address,
+    "COORDINATES": _locate_coordinates,
+    "PARCEL": _locate_parcels,
     "LINK": _locate_profile_link,
     "LOCATION": _locate_town,
     "PESEL": _locate_pesel,

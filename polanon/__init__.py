@@ -49,6 +49,7 @@ from polanon.index import (
     stored_mapping,
     tokens_in,
 )
+from polanon.institutions import Institutions, check_institutions
 from polanon.judge.base import Judge, JudgeError, JudgeFinding
 from polanon.judge.mock import MockJudge
 from polanon.leaks import leaked_tokens
@@ -120,13 +121,24 @@ __all__ = [
     "tokens_in",
 ]
 
-__version__ = "0.4.5"
+__version__ = "0.5.2"
 
 #: The entity types an Anonymizer masks unless told otherwise: every built-in type except DATE.
 #: A date rarely identifies anyone on its own, and masking every deadline and invoice date leaves
 #: the model unable to answer the question the text was sent with. Add it back with
 #: ``DEFAULT_ENABLED | {"DATE"}``.
 DEFAULT_ENABLED = frozenset(ENTITY_TYPES) - {"DATE"}
+
+
+def _masked_by_default(guards: Iterable[Guard]) -> frozenset[str]:
+    """What an Anonymizer of `guards` masks unless told otherwise.
+
+    :data:`DEFAULT_ENABLED` and the custom types the guards declare in ``Guard.entity_types``. The
+    command line's ``--skip`` takes types away from this, never from every type, so a type off by
+    default, such as DATE, stays off, and a custom guard's type stays on.
+    """
+    return DEFAULT_ENABLED.union(*(guard.entity_types for guard in guards))
+
 
 _ARBITER_INSTALL = (
     'pip install "polanon[arbiter]", python -m spacy download pl_core_news_md, then export '
@@ -325,6 +337,7 @@ class Anonymizer:
         judge_fallback: JudgeFallback | str = JudgeFallback.SEND_STAGE1,
         allowlist: Allowlist | None = None,
         pseudonyms: Pseudonyms | None = None,
+        institutions: Institutions = "readable",
     ) -> None:
         """Configure the guards, the optional judge and the policy this facade applies.
 
@@ -340,13 +353,23 @@ class Anonymizer:
             pseudonyms: computes every new token from a secret key, so a value has the same
                 token in every document, process and question, as a search index needs. Without
                 it, tokens are numbered per conversation: ``<OSOBA_1>``, ``<OSOBA_2>``.
+            institutions: what the names of Polish courts, prosecutors' offices and public
+                authorities become, "Sąd Rejonowy w Rzeszowie, I Wydział Cywilny" among them.
+                "readable" leaves them readable but for their town, which stays masked as a place
+                where a guard found it: "Sąd Rejonowy w <MIEJSCE_1>, I Wydział Cywilny".
+                "readable_with_town" leaves the town readable too, but for a place masked
+                elsewhere in the text or the conversation, in any grammatical case: "84-230
+                Rumia" masks the "Rumi" of "Urząd Miasta Rumi". "masked" masks them as any
+                organisation. A person or an identifier next to one is masked in all three; see
+                :mod:`polanon.institutions`.
 
         Raises:
             ValueError: for an entity type that is neither built in nor declared in a guard's
                 ``entity_types``, such as a typo, which would otherwise switch masking off
-                without a word; for a declared type that cannot label a token; and for an
-                unknown fallback.
+                without a word; for a declared type that cannot label a token; for an unknown
+                fallback; and for an `institutions` that is none of the three.
         """
+        check_institutions(institutions)
         for guard in guards:
             for entity_type in sorted(guard.entity_types):
                 problem = custom_type_problem(entity_type)
@@ -355,7 +378,7 @@ class Anonymizer:
         declared = frozenset().union(*(guard.entity_types for guard in guards))
         self.guards = guards
         self.judge = judge
-        self.enabled = set(DEFAULT_ENABLED | declared) if enabled is None else set(enabled)
+        self.enabled = set(_masked_by_default(guards)) if enabled is None else set(enabled)
         unknown = self.enabled - set(ENTITY_TYPES) - declared
         if unknown:
             raise ValueError(
@@ -366,6 +389,7 @@ class Anonymizer:
         self.judge_fallback = JudgeFallback(judge_fallback)
         self.allowlist = allowlist
         self.pseudonyms = pseudonyms
+        self.institutions: Institutions = institutions
 
     async def anonymize(
         self, text: str, mapping: dict[str, str] | None = None
@@ -384,6 +408,7 @@ class Anonymizer:
             judge_fallback=self.judge_fallback,
             allowlist=self.allowlist,
             pseudonyms=self.pseudonyms,
+            institutions=self.institutions,
         )
 
     def anonymize_sync(
@@ -422,6 +447,7 @@ class Anonymizer:
             existing_mapping=dict(mapping or {}),
             allowlist=self.allowlist,
             pseudonyms=self.pseudonyms,
+            institutions=self.institutions,
         )
 
     @staticmethod
@@ -440,7 +466,14 @@ class Anonymizer:
 
     def sweep(self, restored_text: str, mapping: dict[str, str]) -> SweepReport:
         """Check a restored answer for invented tokens and unexpected personal data."""
-        return sweep(restored_text, mapping, self.guards, self.enabled, self.allowlist)
+        return sweep(
+            restored_text,
+            mapping,
+            self.guards,
+            self.enabled,
+            self.allowlist,
+            institutions=self.institutions,
+        )
 
     def mask_chunks(
         self, chunks: str | Sequence[str], mapping: dict[str, str] | None = None

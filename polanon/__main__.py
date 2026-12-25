@@ -11,28 +11,91 @@ With --restore it puts the originals back into masked text, such as a model's an
 it writes one JSON object to stdout instead: the text, and the mapping unless --mapping takes it.
 
 The mapping is what makes the masking reversible, so treat it the way you would treat the original
-document.
+document. --save-key keeps it in a file encrypted under a password instead, and --report writes
+what was replaced, for the records; the report holds the originals. --key reads such a file: to
+restore with it, or to mask a later document of the same case with the same tokens. Masking with
+it needs --save-key, which saves the grown mapping, to the same file too, or --mapping: the
+mapping of a key file is never printed:
+
+    polanon --file umowa.txt --save-key sprawa.key --report umowa.csv > masked.txt
+    polanon --file aneks.txt --key sprawa.key --save-key sprawa.key > aneks-masked.txt
+    polanon --restore --key sprawa.key --file answer.txt
+
+The names of courts, prosecutors' offices and public authorities stay readable but for their town;
+--institutions readable_with_town leaves the town readable too, and --institutions masked masks
+them as any organisation. --skip leaves a type unmasked, named as a type or as its tokens' label:
+
+    polanon --ner --institutions masked --skip GPS --file pismo.txt
+
+A PDF, DOCX or XLSX file, and a scan with OCR, is read as text too, with the docs extra. With --out
+a masked copy of the file is written in its own format instead, and with several --file the copies
+go to the directory --out names, masked with one mapping, which --mapping, --save-key and --report
+take for all of them:
+
+    polanon --file umowa.docx --out umowa-zamaskowana.docx --mapping mapping.json
+    polanon --file umowa.docx --file aneks.pdf --out zamaskowane --save-key sprawa.key
 """
 
 import argparse
 import codecs
 import contextlib
+import getpass
 import json
 import os
 import sys
-from collections.abc import Mapping, Sequence
+import warnings
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TextIO
 
-from polanon import Anonymizer, __version__, default_guards
+from polanon import Anonymizer, __version__, _masked_by_default, default_guards
+from polanon.docs import (
+    IMAGE_TOO_LARGE,
+    MASKABLE_SUFFIXES,
+    OCR_UNAVAILABLE,
+    UNPACKS_TOO_LARGE,
+    UNREADABLE,
+    UNSUPPORTED,
+    UnsupportedFileError,
+    extract_text,
+    mask_file,
+    masked_name,
+)
+from polanon.docs.extract import IMAGE_SUFFIXES
+from polanon.docs.mask import _mask_case
+from polanon.institutions import INSTITUTION_MODES
+from polanon.keyfile import KeyFileError, _require_cryptography, load_mapping, save_mapping
+from polanon.policy import entity_type_named
+from polanon.report import ReplacementReport, replacement_report
+from polanon.types import MaskingUnavailableError
 
 DESCRIPTION = (
     "Mask personal data in text before it goes to an LLM; the mapping goes to stderr. With "
     "--restore, put the originals back into masked text."
 )
 
-#: Exit status when the language model was asked for but is not installed.
+#: Exit status when something asked for is not installed: the language model for --ner, the
+#: cryptography package for --save-key, the docs extra for a PDF, DOCX or XLSX file, OCR for a scan.
 MISSING_MODEL = 3
+
+#: The environment variable --save-key takes the password from; without it, the password is asked
+#: for at the terminal. Never an argument: other users of the machine can read those.
+PASSWORD_VARIABLE = "POLANON_KEY_PASSWORD"  # noqa: S105 - a variable's name, not a password
+
+#: Files read as documents rather than as text, with the docs extra or OCR.
+_DOCUMENTS = frozenset({".pdf", ".docx", ".xlsx", ".xlsm"}) | IMAGE_SUFFIXES
+
+#: Why a file could not be read or masked, as the command says it.
+_FILE_PROBLEMS = {
+    UNSUPPORTED: "polanon masks "
+    + ", ".join(sorted(MASKABLE_SUFFIXES))
+    + " files; save it as one of them",
+    UNREADABLE: "the file is damaged, protected with a password, or not what its name says",
+    OCR_UNAVAILABLE: 'it is a scan, and OCR is not installed: pip install "polanon[ocr]", and '
+    "tesseract with its Polish language data",
+    UNPACKS_TOO_LARGE: "it unpacks to more than polanon reads",
+    IMAGE_TOO_LARGE: "its picture has more pixels than OCR reads",
+}
 
 # Longer byte order marks first: the UTF-32 LE mark starts with the UTF-16 LE one.
 _BYTE_ORDER_MARKS = (
@@ -48,12 +111,19 @@ class UndecodableInputError(ValueError):
     """The input bytes are not text in an encoding polanon can tell apart for certain."""
 
 
+class _NoPasswordError(Exception):
+    """No password could be had for --key or --save-key; the message says why."""
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Anonymize text from the command line, a file or standard input, or restore masked text.
 
     Returns:
-        0 on success, 2 when there was no text or it could not be read or decoded, or the mapping
-        could not be written or read, 3 when --ner is given without spaCy.
+        0 on success, 2 when there was no text or it could not be read or decoded, the mapping, the
+        key file or the report could not be written, the mapping could not be read, the key file
+        of --key could not be read or opened, there was no password for --key or --save-key, or a
+        file could not be masked, 3 when --ner is given without spaCy, --key or --save-key without
+        the cryptography package, or a file needs the docs extra or OCR that is not installed.
     """
     parser = argparse.ArgumentParser(prog="polanon", description=DESCRIPTION)
     parser.add_argument("--version", action="version", version=f"polanon {__version__}")
@@ -61,7 +131,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--file",
         metavar="PATH",
-        help="read the text from this file: UTF-8, UTF-16 or cp1250, told apart by its bytes",
+        action="append",
+        help="read the text from this file: UTF-8, UTF-16 or cp1250, told apart by its bytes; a "
+        "PDF, DOCX or XLSX file needs the docs extra, a scan OCR as well. Give it again for "
+        "several files, with --out",
+    )
+    parser.add_argument(
+        "--out",
+        metavar="PATH",
+        help="write a masked copy of the --file there, in its own format (a PDF or a scan as "
+        ".txt or .docx), and print where; with several --file, the directory for their copies, "
+        "all masked with one mapping",
     )
     parser.add_argument(
         "--mapping",
@@ -73,12 +153,36 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--restore",
         action="store_true",
         help="put the originals back into masked text, such as a model's answer, with the mapping "
-        "from --mapping",
+        "from --mapping or --key",
+    )
+    parser.add_argument(
+        "--save-key",
+        metavar="PATH",
+        help="write the mapping to this file instead of to stderr, encrypted under a password from "
+        f"the {PASSWORD_VARIABLE} environment variable or asked for at the terminal; needs "
+        'pip install "polanon[keyfile]"',
+    )
+    parser.add_argument(
+        "--key",
+        metavar="PATH",
+        help="read the mapping from a key file --save-key wrote, with the password from "
+        f"{PASSWORD_VARIABLE} or asked for once at the terminal: --restore puts the originals "
+        "back with it, and masking starts from it, so a later document of the same case keeps "
+        "its tokens. Masking then needs --save-key, which saves the grown mapping under that "
+        "password, to this file too, or --mapping: the mapping of a key file is never printed",
+    )
+    parser.add_argument(
+        "--report",
+        metavar="PATH",
+        help="also write what was replaced to this file: each token, its type, the original and "
+        "how many times the masked text holds it; CSV, or JSON for a name ending in .json. It "
+        "holds the originals: keep it as safe as the mapping",
     )
     parser.add_argument(
         "--json",
         action="store_true",
-        help="write one JSON object to stdout: the text, and the mapping unless --mapping takes it",
+        help="write one JSON object to stdout: the text, and the mapping unless --mapping or "
+        "--save-key takes it",
     )
     parser.add_argument(
         "--ner", action="store_true", help="also load the spaCy model for names and places"
@@ -93,26 +197,77 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="with --ner, mask every name the model finds, also in English prose and code",
     )
+    parser.add_argument(
+        "--institutions",
+        choices=INSTITUTION_MODES,
+        default="readable",
+        help="what the names of courts, prosecutors' offices and public authorities become: "
+        "readable but for their town, which stays masked as a place (the default), readable "
+        "with their town too, or masked as any organisation",
+    )
+    parser.add_argument(
+        "--skip",
+        action="append",
+        default=[],
+        type=_entity_type,
+        metavar="TYPE",
+        help="leave a type of value unmasked, named as a type or as its tokens' label in any case, "
+        "such as COORDINATES or GPS; may be given many times, and every other type is masked",
+    )
     args = parser.parse_args(argv)
-    if args.file is not None and args.text:
+    files: list[str] = args.file or []
+    if files and args.text:
         parser.error("--file cannot be combined with text arguments")
     if args.paranoid and not args.ner:
         parser.error("--paranoid needs --ner: it sets what the spaCy model may leave out")
-    if args.restore and args.mapping is None:
-        parser.error("--restore needs --mapping: the file the masking wrote the mapping to")
-    if args.restore and args.ner:
-        parser.error("--restore finds nothing, so it takes no --ner or --paranoid")
+    if args.restore and args.mapping is None and args.key is None:
+        parser.error(
+            "--restore needs --mapping or --key: the file the masking wrote the mapping to"
+        )
+    if args.restore and args.mapping is not None and args.key is not None:
+        parser.error("--restore reads the mapping from --mapping or from --key, not from both")
+    if args.restore and (args.ner or args.skip or args.institutions != "readable"):
+        parser.error(
+            "--restore finds nothing, so it takes no --ner, --paranoid, --institutions or --skip"
+        )
+    if args.restore and args.save_key is not None:
+        parser.error(
+            "--save-key writes a mapping when masking; --restore reads one from --mapping or --key"
+        )
+    if args.key is not None and not args.restore and args.save_key is None and args.mapping is None:
+        # A case kept encrypted must not reach the terminal or a log for want of one option.
+        parser.error(
+            "--key needs --save-key or --mapping when masking: the file to keep the grown mapping "
+            "in, since the mapping of a key file is never printed"
+        )
+    if args.restore and args.out is not None:
+        parser.error("--restore writes the text to stdout, so it takes no --out")
+    if args.out is not None and not files:
+        parser.error("--out writes masked copies of files: name them with --file")
+    if len(files) > 1 and args.out is None:
+        parser.error("several --file need --out: the directory to write their masked copies to")
+    clash = _clash(args, files)
+    if clash is not None:
+        parser.error(clash)
 
     _write_utf8(sys.stdout)
     _write_utf8(sys.stderr)
+    if args.out is not None:
+        return _mask_files(files, args)
+    source = files[0] if files else None
     try:
-        text = _read_input(args.file, args.text)
+        text = _read_input(source, args.text)
     except OSError as exc:
-        print(f"polanon: cannot read {args.file}: {_reason(exc)}", file=sys.stderr)
+        print(f"polanon: cannot read {source}: {_reason(exc)}", file=sys.stderr)
         return 2
     except UndecodableInputError as exc:
         print(f"polanon: {exc}; save the text as UTF-8 and try again", file=sys.stderr)
         return 2
+    except ModuleNotFoundError as exc:
+        print(f"polanon: {exc}", file=sys.stderr)
+        return MISSING_MODEL
+    except UnsupportedFileError as exc:
+        return _file_problem(exc, "read")
     if not text.strip():
         print(
             f"nothing to {'restore' if args.restore else 'mask'}: pass text as arguments, with "
@@ -121,7 +276,84 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
     if args.restore:
-        return _restore(text, args.mapping, as_json=args.json)
+        return _restore(text, args)
+    status, password = _key_password_for(args)
+    if status:
+        return status
+    case = _case_mapping(args, password)
+    if case is None:
+        return 2
+    anonymizer = _anonymizer(args)
+    if anonymizer is None:
+        return MISSING_MODEL
+
+    result = anonymizer.anonymize_sync(text, case)
+    # The files first: masked text that cannot be restored is of no use to anyone.
+    if not _kept(args, result.mapping, replacement_report(result), password):
+        return 2
+    if args.mapping is None and args.save_key is None:
+        if args.json:
+            print(_object({"text": result.anonymized, "mapping": result.mapping}))
+            return 0
+        # Flushed, so in one terminal the masked text comes before the unbuffered mapping.
+        print(result.anonymized, flush=True)
+        print(json.dumps(result.mapping, ensure_ascii=False, indent=2), file=sys.stderr)
+        return 0
+    print(_object({"text": result.anonymized}) if args.json else result.anonymized)
+    return 0
+
+
+def _key_password_for(args: argparse.Namespace) -> tuple[int, str]:
+    """Check that --key and --save-key can work and get their password, before anything is masked.
+
+    One password serves both: the one that opens the key file --key reads, asked for once, which
+    --save-key saves the grown mapping under; --save-key alone asks for a new one twice.
+
+    Returns:
+        0 and the password, "" without either; or the exit status and "" once it has said why
+        the key file cannot work.
+    """
+    if args.save_key is None and args.key is None:
+        return 0, ""
+    # Before the password is asked for, and before anything is masked.
+    try:
+        _require_cryptography()
+    except ModuleNotFoundError as exc:
+        print(f"polanon: {exc}", file=sys.stderr)
+        return MISSING_MODEL, ""
+    try:
+        return 0, _key_password(twice=args.key is None)
+    except _NoPasswordError as exc:
+        print(f"polanon: {exc}", file=sys.stderr)
+        return 2, ""
+
+
+def _case_mapping(args: argparse.Namespace, password: str) -> dict[str, str] | None:
+    """The mapping masking starts from: the one in the key file of --key, or none.
+
+    Returns:
+        The mapping, empty without --key; None once it has said why the key file did not open.
+    """
+    return {} if args.key is None else _opened_key(args.key, password)
+
+
+def _opened_key(path: str, password: str) -> dict[str, str] | None:
+    """The mapping of the key file at `path`, or None once it has said why it did not open.
+
+    The message names the file and never a value: a wrong password, a file that is no key file,
+    one cut short or changed after it was saved, or one a newer polanon wrote.
+    """
+    try:
+        return load_mapping(path, password)
+    except OSError as exc:
+        print(f"polanon: cannot read {path}: {_reason(exc)}", file=sys.stderr)
+    except KeyFileError as exc:
+        print(f"polanon: {exc}", file=sys.stderr)
+    return None
+
+
+def _anonymizer(args: argparse.Namespace) -> Anonymizer | None:
+    """The anonymizer the options ask for, or None once it has said what to install."""
     try:
         guards = default_guards(
             with_ner=args.ner,
@@ -130,34 +362,183 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     except ModuleNotFoundError as exc:
         print(f"polanon: {exc}", file=sys.stderr)
-        return MISSING_MODEL
+        return None
+    return Anonymizer(
+        guards,
+        enabled=_masked_by_default(guards) - set(args.skip),
+        institutions=args.institutions,
+    )
 
-    result = Anonymizer(guards).anonymize_sync(text)
-    if args.mapping is None:
-        if args.json:
-            print(_object({"text": result.anonymized, "mapping": result.mapping}))
-            return 0
-        # Flushed, so in one terminal the masked text comes before the unbuffered mapping.
-        print(result.anonymized, flush=True)
-        print(json.dumps(result.mapping, ensure_ascii=False, indent=2), file=sys.stderr)
-        return 0
-    # The mapping first: masked text that cannot be restored is of no use to anyone.
+
+def _entity_type(name: str) -> str:
+    """The entity type --skip names, or the reason it names none, as argparse reports it."""
     try:
-        _write_mapping(args.mapping, result.mapping)
-    except OSError as exc:
-        print(f"polanon: cannot write {args.mapping}: {_reason(exc)}", file=sys.stderr)
+        return entity_type_named(name)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+def _kept(
+    args: argparse.Namespace, mapping: Mapping[str, str], report: ReplacementReport, password: str
+) -> bool:
+    """Write the key file, the mapping and the report the options ask for; False after a failure."""
+    if args.save_key is not None and not _written(
+        args.save_key, lambda path: save_mapping(mapping, path, password)
+    ):
+        return False
+    if args.mapping is not None and not _written(
+        args.mapping, lambda path: _write_mapping(path, mapping)
+    ):
+        return False
+    return args.report is None or _written(args.report, lambda path: _write_report(path, report))
+
+
+def _mask_files(files: Sequence[str], args: argparse.Namespace) -> int:
+    """Write masked copies of the files with one mapping, and print where each one went.
+
+    One file goes to the path --out names, or into it when it is a directory; several go into
+    the directory, which is made when it is missing. The password for --key and --save-key is
+    asked for before anything is masked, and the mapping starts from the one of --key. The copies
+    are written first, then the key file, the mapping and the report, which counts the tokens of
+    every copy.
+    """
+    status, password = _key_password_for(args)
+    if status:
+        return status
+    case = _case_mapping(args, password)
+    if case is None:
         return 2
-    print(_object({"text": result.anonymized}) if args.json else result.anonymized)
+    anonymizer = _anonymizer(args)
+    if anonymizer is None:
+        return MISSING_MODEL
+    sources = [Path(name) for name in files]
+    copies = _copies(files, args.out)
+    try:
+        if _into_directory(files, args.out):
+            mapping, results = _mask_case(sources, Path(args.out), anonymizer, case)
+        else:
+            result = mask_file(sources[0], copies[0], anonymizer, case)
+            mapping, results = result.mapping, [result]
+    except ModuleNotFoundError as exc:
+        print(f"polanon: {exc}", file=sys.stderr)
+        return MISSING_MODEL
+    except UnsupportedFileError as exc:
+        return _file_problem(exc, "mask")
+    except OSError as exc:
+        name = str(exc.filename or args.out)
+        doing = "read" if name in {str(source) for source in sources} else "write"
+        print(f"polanon: cannot {doing} {name}: {_reason(exc)}", file=sys.stderr)
+        return 2
+    except (ValueError, MaskingUnavailableError) as exc:
+        print(f"polanon: {exc}", file=sys.stderr)
+        return 2
+    # Every copy's tokens are counted: a token several copies hold, in all of them.
+    report = replacement_report(mapping, "\n".join(result.anonymized for result in results))
+    if not _kept(args, mapping, report, password):
+        return 2
+    names = [str(copy) for copy in copies]
+    if args.mapping is None and args.save_key is None:
+        if args.json:
+            print(_object({"files": names, "mapping": mapping}))
+            return 0
+        print("\n".join(names), flush=True)
+        print(json.dumps(mapping, ensure_ascii=False, indent=2), file=sys.stderr)
+        return 0
+    print(_object({"files": names}) if args.json else "\n".join(names))
     return 0
 
 
-def _restore(text: str, path: str, *, as_json: bool) -> int:
-    """Put the originals back into masked text, with the mapping from `path`."""
+def _into_directory(files: Sequence[str], out: str) -> bool:
+    """Whether --out names a directory for the copies, rather than the one copy itself."""
+    return len(files) > 1 or Path(out).is_dir() or out.endswith(("/", "\\"))
+
+
+def _copies(files: Sequence[str], out: str | None) -> list[Path]:
+    """Where --out writes the masked copies of the files: nowhere without --out."""
+    if out is None:
+        return []
+    if _into_directory(files, out):
+        return [Path(out) / masked_name(Path(name)) for name in files]
+    return [Path(out)]
+
+
+def _clash(args: argparse.Namespace, files: Sequence[str]) -> str | None:
+    """Say which file the command would write over one it reads or writes already, or None.
+
+    A mapping written over the document it came from, or a report over the mapping, loses what
+    the masking was for, so such a command is refused before anything is read. The key file
+    --key reads is written over by --save-key alone, which saves the case's grown mapping there.
+    """
+    taken: dict[str, str] = {_same(name): f"--file {name}" for name in files}
+    if args.restore and args.mapping is not None:
+        taken[_same(args.mapping)] = f"--mapping {args.mapping}"
+    if args.key is not None and not (
+        args.save_key is not None and _same(args.save_key) == _same(args.key)
+    ):
+        taken.setdefault(_same(args.key), f"--key {args.key}")
+    written = [(str(copy), f"the masked copy {copy}") for copy in _copies(files, args.out)]
+    if not args.restore and args.mapping is not None:
+        written.append((args.mapping, f"--mapping {args.mapping}"))
+    for option, path in (("--save-key", args.save_key), ("--report", args.report)):
+        if path is not None:
+            written.append((path, f"{option} {path}"))
+    for path, what in written:
+        key = _same(path)
+        if key in taken:
+            return f"{what} would be written over {taken[key]}: give it another path"
+        taken[key] = what
+    return None
+
+
+def _same(path: str) -> str:
+    """A path as the file system tells it apart: absolute, and in one case where case is ignored."""
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _file_problem(exc: UnsupportedFileError, doing: str) -> int:
+    """Say why a file could not be read or masked; OCR that is not installed is a missing piece."""
+    which = exc.filename or "the file"
+    print(
+        f"polanon: cannot {doing} {which}: {_FILE_PROBLEMS.get(exc.reason, exc.reason)}",
+        file=sys.stderr,
+    )
+    return MISSING_MODEL if exc.reason == OCR_UNAVAILABLE else 2
+
+
+def _restore(text: str, args: argparse.Namespace) -> int:
+    """Put the originals back into masked text, with the mapping of --mapping or of --key."""
+    status, mapping = _restoring_mapping(args)
+    if status:
+        return status
+    restored = Anonymizer.restore(text, mapping)
+    # The tokens counted are those of the masked text, such as the model's answer.
+    report = args.report
+    if report is not None and not _written(
+        report, lambda target: _write_report(target, replacement_report(mapping, text))
+    ):
+        return 2
+    print(_object({"text": restored}) if args.json else restored)
+    return 0
+
+
+def _restoring_mapping(args: argparse.Namespace) -> tuple[int, dict[str, str]]:
+    """The mapping --restore restores with: the key file's of --key, or the JSON of --mapping.
+
+    Returns:
+        0 and the mapping; or the exit status and an empty mapping once it has said why there is
+        none.
+    """
+    if args.key is not None:
+        status, password = _key_password_for(args)
+        if status:
+            return status, {}
+        mapping = _opened_key(args.key, password)
+        return (2, {}) if mapping is None else (0, mapping)
+    path = args.mapping
     try:
-        mapping = _read_mapping(path)
+        return 0, _read_mapping(path)
     except OSError as exc:
         print(f"polanon: cannot read {path}: {_reason(exc)}", file=sys.stderr)
-        return 2
     except (ValueError, UndecodableInputError):
         # What the file holds stays out of the message: it may be the originals.
         print(
@@ -165,10 +546,72 @@ def _restore(text: str, path: str, *, as_json: bool) -> int:
             "for, as --mapping writes it",
             file=sys.stderr,
         )
-        return 2
-    restored = Anonymizer.restore(text, mapping)
-    print(_object({"text": restored}) if as_json else restored)
-    return 0
+    return 2, {}
+
+
+def _key_password(*, twice: bool = True) -> str:
+    """The key file's password: from the environment, or typed at the terminal.
+
+    A new key file's password is typed twice, so a typo does not lock the mapping away; the
+    password of a key file that exists is typed once, since the file tells a wrong one. It is
+    never read from standard input, where it would show as it is typed and where the text to mask
+    may have come from.
+
+    Raises:
+        _NoPasswordError: with no terminal to ask at, an empty password, or two that differ.
+    """
+    password = os.environ.get(PASSWORD_VARIABLE, "")
+    if password:
+        return password
+    no_terminal = f"no terminal to ask for the key file's password: set {PASSWORD_VARIABLE}"
+    if not _console_attached():
+        raise _NoPasswordError(no_terminal)
+    with warnings.catch_warnings():
+        # Without a terminal getpass warns and reads standard input instead; the warning stops it.
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            password = getpass.getpass("Password for the key file: ")
+            again = getpass.getpass("The same password again: ") if twice else password
+        except (EOFError, getpass.GetPassWarning):
+            raise _NoPasswordError(no_terminal) from None
+    if not password:
+        raise _NoPasswordError("the key file's password is empty")
+    if password != again:
+        raise _NoPasswordError("the two passwords differ; nothing was masked or written")
+    return password
+
+
+def _console_attached() -> bool:
+    """Whether a person can be asked for a password at a terminal.
+
+    On Windows getpass reads the console whatever standard input is, and with nobody at it, as in
+    a scheduled task, a CI job or a script that captures the output, it waits for ever. A standard
+    stream that is a console is the sign of somebody in front of it; isatty() is no such sign there,
+    since it takes NUL for a terminal. Elsewhere getpass opens the terminal itself and warns when
+    there is none.
+    """
+    attached = True
+    if sys.platform == "win32":
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        mode = ctypes.c_ulong()
+        # STD_INPUT_HANDLE, STD_OUTPUT_HANDLE and STD_ERROR_HANDLE.
+        attached = any(
+            kernel32.GetConsoleMode(kernel32.GetStdHandle(handle), ctypes.byref(mode))
+            for handle in (-10, -11, -12)
+        )
+    return attached
+
+
+def _written(path: str, write: Callable[[str], None]) -> bool:
+    """Write a file with `write`; when that fails, say so on stderr and return False."""
+    try:
+        write(path)
+    except OSError as exc:
+        print(f"polanon: cannot write {path}: {_reason(exc)}", file=sys.stderr)
+        return False
+    return True
 
 
 def _read_mapping(path: str) -> dict[str, str]:
@@ -191,8 +634,13 @@ def _object(fields: Mapping[str, object]) -> str:
 
 
 def _read_input(path: str | None, words: Sequence[str]) -> str:
-    """Return the text to mask from the file, the arguments or standard input, in that order."""
+    """Return the text to mask from the file, the arguments or standard input, in that order.
+
+    A PDF, DOCX or XLSX file, or a picture, is read as a document, whole.
+    """
     if path is not None:
+        if Path(path).suffix.lower() in _DOCUMENTS:
+            return extract_text(path, max_chars=None)
         return _decode(Path(path).read_bytes())
     if words:
         return " ".join(words)
@@ -263,7 +711,24 @@ def _strict(raw: bytes, encoding: str) -> str:
 
 
 def _write_mapping(path: str, mapping: Mapping[str, str]) -> None:
-    """Write the mapping as UTF-8 JSON, readable by its owner only where the OS allows.
+    """Write the mapping as UTF-8 JSON, readable by its owner only where the OS allows."""
+    _write_private(path, json.dumps(mapping, ensure_ascii=False, indent=2) + "\n")
+
+
+def _write_report(path: str, report: ReplacementReport) -> None:
+    """Write the report as JSON for a name ending in .json, as CSV for any other.
+
+    The CSV starts with a byte order mark, which Excel needs to read its Polish letters as UTF-8.
+    Like the mapping, the report holds the originals, so it is readable by its owner only.
+    """
+    if Path(path).suffix.lower() == ".json":
+        _write_private(path, report.to_json() + "\n")
+    else:
+        _write_private(path, report.to_csv(), encoding="utf-8-sig")
+
+
+def _write_private(path: str, text: str, *, encoding: str = "utf-8") -> None:
+    r"""Write text readable by its owner only where the OS allows, lines ending in "\n".
 
     A file that already exists is narrowed to its owner too before anything is written to it:
     the mode given to `os.open` applies only to a file it creates, and one left at 0644 by an
@@ -273,9 +738,8 @@ def _write_mapping(path: str, mapping: Mapping[str, str]) -> None:
     if hasattr(os, "fchmod"):
         with contextlib.suppress(OSError):  # not the file's owner: it keeps what its owner set
             os.fchmod(descriptor, 0o600)
-    with open(descriptor, "w", encoding="utf-8", newline="\n") as handle:
-        json.dump(mapping, handle, ensure_ascii=False, indent=2)
-        handle.write("\n")
+    with open(descriptor, "w", encoding=encoding, newline="\n") as handle:
+        handle.write(text)
 
 
 def _reason(exc: OSError) -> str:

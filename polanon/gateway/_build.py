@@ -17,11 +17,13 @@ from polanon import (
     Allowlist,
     Anonymizer,
     Pseudonyms,
+    _masked_by_default,
     default_guards,
     ner_available,
 )
 from polanon.allowlist import NAME_TYPES, PROTECTED_SOURCES
 from polanon.guards.base import Guard
+from polanon.guards.names_pl import NAME_SCORE
 from polanon.policy import Mode
 
 
@@ -64,7 +66,14 @@ def anonymizer(args: argparse.Namespace, env: Mapping[str, str]) -> tuple[Anonym
         )
     else:
         guards = default_guards(with_ner=with_ner, spacy_model=args.spacy_model, mode=mode)
-    anonymizer = Anonymizer(guards, allowlist=allowlist, pseudonyms=pseudonyms)
+    anonymizer = Anonymizer(
+        guards,
+        # The default less what --skip names, never every type: DATE, off by default, stays off.
+        enabled=_masked_by_default(guards) - set(args.skip),
+        allowlist=allowlist,
+        pseudonyms=pseudonyms,
+        institutions=args.institutions,
+    )
     return anonymizer, detection
 
 
@@ -93,8 +102,9 @@ def _arbiter_guards(args: argparse.Namespace) -> list[Guard]:
 def worker_anonymizer(args: argparse.Namespace) -> Anonymizer:
     """The anonymizer of one masking process, built as the gateway built its own.
 
-    It runs in that process, and reads ``POLANON_KEY`` from the environment the process inherits
-    from the gateway: the key is never among the arguments, which are pickled to reach it.
+    It runs in that process, from the gateway's options, ``--institutions`` and ``--skip`` among
+    them, and reads ``POLANON_KEY`` from the environment the process inherits from the gateway:
+    the key is never among the arguments, which are pickled to reach it.
     """
     return anonymizer(args, os.environ)[0]
 
@@ -128,7 +138,9 @@ class OperatorNames(Allowlist):
         super().__init__([*well_known, *operator])
         self._operator = Allowlist(operator)
 
-    def exempts(self, entity_type: str, fragment: str, source: str = "") -> bool:
+    def exempts(
+        self, entity_type: str, fragment: str, source: str = "", score: float = NAME_SCORE
+    ) -> bool:
         """Leave an operator's name readable, and anything else as the well-known list does."""
         if (
             entity_type in NAME_TYPES
@@ -136,4 +148,4 @@ class OperatorNames(Allowlist):
             and self._operator.allows(fragment)
         ):
             return True
-        return super().exempts(entity_type, fragment, source)
+        return super().exempts(entity_type, fragment, source, score)

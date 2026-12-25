@@ -13,11 +13,12 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 
 from polanon._detection import detect
-from polanon._inflection import CASE_NAMES, inflected
-from polanon._matching import Haystack, fold, known_value_ranges, type_of
+from polanon._inflection import CASE_NAMES, inflected, surname_forms
+from polanon._matching import Haystack, fold, held_type, known_value_ranges, type_of
 from polanon._view import detection_view
 from polanon.allowlist import _ATTACHED_ENDINGS, Allowlist
 from polanon.guards.base import Guard
+from polanon.institutions import Institutions, without_institutions
 from polanon.stream_restore import RESTORED_TOKEN_PATTERN
 from polanon.types import Span, merge_spans
 
@@ -77,11 +78,17 @@ def _declined_people(known: list[tuple[str, str]], text: str) -> list[tuple[str,
 
 @lru_cache(maxsize=4096)
 def _forms(value: str) -> tuple[str, ...]:
-    """Every case `value` declines into, other than as it was written."""
+    """Every case `value` declines into, other than as it was written, and its surname's cases.
+
+    A surname's token gives the surname alone, ``<OSOBA_1:nazwisko:celownik>`` "Kowalskiemu".
+    """
     forms: list[str] = []
     for case in CASE_NAMES:
         form = inflected(value, "PERSON", case)
         if form is not None and form != value and form not in forms:
+            forms.append(form)
+    for _, form in surname_forms(value):
+        if form not in forms:
             forms.append(form)
     return tuple(forms)
 
@@ -105,11 +112,16 @@ def sweep(
     guards: Iterable[Guard],
     enabled: set[str],
     allowlist: Allowlist | None = None,
+    *,
+    institutions: Institutions = "readable",
 ) -> SweepReport:
     """Scan a restored answer for invented tokens and personal data that was not in the mapping.
 
     Names on the `allowlist` are not reported: an answer about a campaign on Facebook is expected
-    to say "Facebook".
+    to say "Facebook". Neither are the names of courts and offices that `institutions` leaves
+    readable: a letter to "Sąd Rejonowy" names the court it goes to. A town in one is reported as
+    stage 1 would mask it, so with "readable" an answer that moves the case to another court's
+    town is flagged.
 
     A detection counts as new only when some letter or digit of it lies outside every known value
     and every token in the answer. Comparing whole strings reported the conversation's own data as
@@ -126,7 +138,8 @@ def sweep(
 
     A person also counts as known in every case the restore declines a name into: a token with a
     case gives "Janie Kowalski" or "Janem Kowalskim" where the mapping holds "Janowi Kowalskiemu",
-    a stem that changes, which no glued ending spells.
+    a stem that changes, which no glued ending spells. So does the person's surname alone, in
+    every case, as a surname's token gives it: "Kowalskiego" for ``<OSOBA_1:nazwisko:dopełniacz>``.
 
     The answer is read the way :func:`~polanon.anonymize` reads a text: a PESEL with a zero-width
     space in it is still a PESEL, and a known name spelled in capitals or with a no-break space is
@@ -142,7 +155,7 @@ def sweep(
     haystack = Haystack.of(restored_text, view)
     ranges = [match.span() for match in tokens]
     ranges += known_value_ranges(restored_text, haystack, known)
-    names = [(value, token) for value, token in known if type_of(token) in _DECLINED_TYPES]
+    names = [(value, token) for value, token in known if held_type(token) in _DECLINED_TYPES]
     ranges += [
         (end, _glued_end(restored_text, end))
         for _, end in known_value_ranges(restored_text, haystack, names)
@@ -152,6 +165,7 @@ def sweep(
     detected = detect(restored_text, view, enabled, list(guards))
     if allowlist is not None:
         detected = allowlist.drop_allowed(detected, restored_text)
+    detected = without_institutions(detected, restored_text, view, institutions, enabled)
     new_spans = [
         span
         for span in merge_spans(detected, restored_text)

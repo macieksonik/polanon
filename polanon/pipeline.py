@@ -19,8 +19,8 @@ from dataclasses import dataclass
 
 from polanon._canonical import canonical
 from polanon._detection import detect
-from polanon._inflection import CASE_NAMES, case_of, inflected
-from polanon._known_parts import known_forms, known_parts, logins_of, person_parts
+from polanon._inflection import CASE_NAMES, case_of, inflected, surname_cases
+from polanon._known_parts import form_keys, known_parts, logins_of, person_parts
 from polanon._matching import (
     CASED_TOKEN_RE,
     TOKEN_RE,
@@ -29,23 +29,34 @@ from polanon._matching import (
     base_token,
     folds,
     form_matches,
+    held_type,
     known_value_matches,
     place_known_values,
     reading,
     skeleton,
+    surname_holder,
     token_keys,
     type_of,
     value_keys,
 )
-from polanon._view import detection_view
+from polanon._quotes import unquoted
+from polanon._view import View, detection_view
 from polanon.allowlist import Allowlist
 from polanon.guards.base import Guard
-from polanon.guards.names_pl import capital_tells_a_name
+from polanon.guards.names_pl import capital_opens_a_sentence, capital_tells_a_name
+from polanon.institutions import Institutions, towns_of_places, without_institutions
 from polanon.judge.base import Judge, JudgeError, JudgeFinding
 from polanon.judge.parsing import MIN_FINDING_CHARS
-from polanon.policy import ENTITY_TYPES, token_for
+from polanon.policy import ENTITY_TYPES, SURNAME, token_for
 from polanon.pseudonyms import Pseudonyms, owner_lookup
-from polanon.types import AnonymizationResult, JudgeFallback, Span, _trim, merge_spans
+from polanon.types import (
+    ADDED_SOURCE,
+    AnonymizationResult,
+    JudgeFallback,
+    Span,
+    _trim,
+    merge_spans,
+)
 
 
 class _TokenAllocator:
@@ -74,6 +85,20 @@ class _TokenAllocator:
     back. A case is written only where declining the kept form gives exactly the text's spelling,
     so restoring the masked text gives the text back; any other form keeps a token of its own. A
     stable token carries no case, since it is what an index searches for.
+
+    A person's surname written alone, "Kowalskiemu" after "Jan Kowalski", takes the person's token
+    with "nazwisko" and the surname's case: ``<OSOBA_1:nazwisko:celownik>``, or
+    ``<OSOBA_1:nazwisko>`` for the surname as the kept form writes it. Before, it went out as a
+    second person. It is told whose surname it is by the one person of the conversation whose
+    surname, declined as the first name beside it tells, gives the word: "Nowakowi" is Jan Nowak's,
+    never Anna Nowak's, and a surname that two people's names give keeps a token of its own, as
+    does one the rules cannot decline. That is worked out again wherever the surname is masked, so
+    once a second person with the surname joins the conversation, the surname is nobody's in
+    particular from then on and takes a token of its own. The surname joins the mapping under its
+    person's token, as the text wrote it, so it is masked wherever it appears later, as any value
+    is, and restoring gives it back exactly. A person the text names further on, after the
+    surname, is given the next number at the surname, so the numbers still follow the reading
+    order.
     """
 
     def __init__(
@@ -83,15 +108,25 @@ class _TokenAllocator:
         pseudonyms: Pseudonyms | None = None,
     ) -> None:
         self._mapping: dict[str, str] = dict(existing_mapping)
+        #: A key of a value -> its token. A surname's token is never one of them: the person a
+        #: surname belongs to is worked out anew each time, see :meth:`_surname`.
         self._by_value: dict[tuple[str, str], str] = {}
         self._counters: dict[str, int] = {}
         #: The canonical form of a person -> the tokens of the forms masked so far.
         self._people: dict[str, list[str]] = {}
+        #: Every person's token and kept form, in the order they became known.
+        self._persons: list[tuple[str, str]] = []
+        #: The people the text being masked names, before all of them have tokens.
+        self._expected: list[str] = []
         self._pseudonyms = pseudonyms
         self._taken = (
             None if pseudonyms is None else owner_lookup(pseudonyms, self._mapping, type_of)
         )
         for token, value in existing_mapping.items():
+            holder = surname_holder(token)
+            if holder is not None:
+                self._reserve(holder)  # the number stays the person's, whatever the mapping lost
+                continue
             entity_type = type_of(token)
             if entity_type is None:
                 continue
@@ -127,6 +162,11 @@ class _TokenAllocator:
             known = self._by_value.get(key)
             if known is not None:
                 return known
+        surname = self._surname(value, entity_type, keys)
+        if surname is not None:
+            # Another spelling of the surname may hold the token already: the first one stays.
+            self._mapping.setdefault(surname, value)
+            return surname
         declined = self._declined(value, entity_type)
         if declined is not None:
             return declined
@@ -151,11 +191,82 @@ class _TokenAllocator:
         return token
 
     def _know_person(self, token: str, value: str, entity_type: str) -> None:
-        """Remember a person's token by the canonical form of its value, for the other cases."""
+        """Remember a person's token by the canonical form of its value, for the other cases.
+
+        The person is remembered with the form the mapping keeps, too, for its surname written
+        alone; :func:`~polanon._inflection.surname_cases` declines it once per process.
+        """
         if self._pseudonyms is None and entity_type == "PERSON":
             tokens = self._people.setdefault(canonical(value, entity_type), [])
             if token not in tokens:
                 tokens.append(token)
+                self._persons.append((token, value))
+
+    def expect(self, values: Iterable[str]) -> None:
+        """Note the people a text names, in reading order, before their tokens are handed out.
+
+        A surname written before the person's whole name then finds the person; see
+        :meth:`_surname`.
+        """
+        self._expected = list(values)
+
+    def _surname(self, value: str, entity_type: str, keys: list[tuple[str, str]]) -> str | None:
+        """Return the token of the one person whose surname `value` is, with its case, or None.
+
+        The people are those of the conversation and those the text names further on. A person
+        the text names only after the surname has no token yet, and is given it here, at the
+        surname, so the person's number follows the reading order.
+        """
+        if self._pseudonyms is not None or entity_type != "PERSON" or " " in reading(value):
+            return None  # a surname is one word, "Nowak-Kowalska" too
+        holders = self._holders(keys)
+        named_later: dict[str, str] = {}  # the canonical form of a person not known yet -> name
+        for name in self._expected:
+            if not self._gives(name, keys):
+                continue
+            token = self._known_token(name)
+            if token is None:
+                named_later.setdefault(canonical(name, entity_type), name)
+            else:
+                holders.setdefault(token, [])
+        if len(holders) + len(named_later) != 1:
+            return None
+        if named_later:
+            self.allocate(next(iter(named_later.values())), entity_type)
+            holders = self._holders(keys)
+            if len(holders) != 1:
+                return None
+        token, cases = next(iter(holders.items()))
+        if not cases:
+            return None  # a person whose kept form, unlike the name in the text, gives no such form
+        case_name = min(cases, key=_CASE_ORDER.index)
+        part = SURNAME if case_name is None else f"{SURNAME}:{case_name}"
+        return f"{token[:-1]}:{part}>"
+
+    def _holders(self, keys: list[tuple[str, str]]) -> dict[str, list[str | None]]:
+        """Return the people known so far whose surname gives a form with one of `keys`."""
+        holders: dict[str, list[str | None]] = {}
+        for token, value in self._persons:
+            forms = surname_cases(value)
+            cases = [case for key in keys for case in forms.get(key, ())]
+            if cases:
+                holders[token] = list(dict.fromkeys(cases))
+        return holders
+
+    @staticmethod
+    def _gives(name: str, keys: list[tuple[str, str]]) -> bool:
+        """Return whether the surname of the person `name` gives a form with one of `keys`."""
+        forms = surname_cases(name)
+        return any(key in forms for key in keys)
+
+    def _known_token(self, name: str) -> str | None:
+        """Return the token of the person `name` if the conversation knows them, or None."""
+        for key in token_keys(name, "PERSON"):
+            known = self._by_value.get(key)
+            if known is not None:
+                return _base(known)
+        declined = self._declined(name, "PERSON")
+        return None if declined is None else _base(declined)
 
     def _declined(self, value: str, entity_type: str) -> str | None:
         """Return the token of a person `value` names in another case, with that case, or None.
@@ -179,6 +290,17 @@ class _TokenAllocator:
         return self._mapping
 
 
+#: The order a surname's cases are written in when one form is several: the surname as the kept
+#: form writes it first, then the cases as Polish grammars list them.
+_CASE_ORDER: list[str | None] = [None, *CASE_NAMES]
+
+
+def _base(token: str) -> str:
+    """Return the token a token in a text stands for: ``<OSOBA_1>`` for ``<OSOBA_1:celownik>``."""
+    match = CASED_TOKEN_RE.fullmatch(token)
+    return token if match is None else base_token(match)
+
+
 def mask_known_values(text: str, mapping: dict[str, str]) -> str:
     """Replace every occurrence of a value `mapping` already holds with that value's token.
 
@@ -191,7 +313,8 @@ def mask_known_values(text: str, mapping: dict[str, str]) -> str:
     already in the text are left alone, except where token-shaped text is no token: a placeholder
     somebody typed, which the mapping records as standing for itself, or one that is itself a value
     the mapping hides, such as a password written as "<ADMIN_2024>". A word after a token's colon
-    that names no case, "<OSOBA_1:Kowalski>", is text as well.
+    that names no case, "<OSOBA_1:Kowalski>", is text as well. A surname the mapping holds under
+    its person's token, ``<OSOBA_1:nazwisko:celownik>``, is replaced with that token.
 
     Args:
         text: previously masked text.
@@ -203,8 +326,10 @@ def mask_known_values(text: str, mapping: dict[str, str]) -> str:
     values = [
         (value, token)
         for token, value in mapping.items()
-        if value != token and TOKEN_RE.fullmatch(token)
+        if value != token and held_type(token) is not None
     ]
+    # A surname that became two people's keeps a token of its own too, which is the one to write.
+    values.sort(key=lambda pair: surname_holder(pair[1]) is not None)
     haystack = Haystack.of(text, detection_view(text))
     hidden = {value.strip() for value, _ in values}
     occupied = [
@@ -250,16 +375,22 @@ def _masked_already(text: str, mapping: dict[str, str]) -> list[tuple[int, int]]
     placeholder the caller typed stands for itself and shelters nothing, and neither does
     token-shaped text the mapping hides as a value, such as a password written "<ADMIN_2024>".
     A token with a case, "<OSOBA_8:dopełniacz>", is masked text as its token is; a word after the
-    colon that names no case is text (see :func:`_sheltered`).
+    colon that names no case is text (see :func:`_sheltered`). So is a surname's token the mapping
+    holds, ``<OSOBA_8:nazwisko:celownik>``, even where it no longer holds the person's own.
     """
     hidden = {value.strip() for token, value in mapping.items() if value != token}
-    tokens = ((match, base_token(match)) for match in CASED_TOKEN_RE.finditer(text))
     return [
         part
-        for match, token in tokens
-        if mapping.get(token, token) != token and match[0] not in hidden
+        for match in CASED_TOKEN_RE.finditer(text)
+        if match[0] not in hidden
+        and (_holds(mapping, base_token(match)) or _holds(mapping, match[0]))
         for part in _sheltered(match)
     ]
+
+
+def _holds(mapping: dict[str, str], token: str) -> bool:
+    """Return whether the mapping keeps a value for `token`, not the token standing for itself."""
+    return mapping.get(token, token) != token
 
 
 def _outside(spans: list[Span], ranges: list[tuple[int, int]], text: str) -> list[Span]:
@@ -286,7 +417,8 @@ _DIGIT_TYPES = frozenset(
     {"PESEL", "NIP", "REGON", "KRS", "PL_ID", "PL_PASSPORT", "DRIVING_LICENCE", "IBAN"}
     | {"CREDIT_CARD", "PHONE"}
     | {"POSTAL_CODE", "ADDRESS", "PLATE", "VIN", "DATE", "BIRTH_DATE", "TAX_ID", "COMPANY_ID"}
-    | {"BANK_ACCOUNT"}
+    | {"BANK_ACCOUNT", "LAND_REGISTER", "PARCEL", "CASE_NUMBER", "COORDINATES", "KSEF"}
+    | {"CASE_REFERENCE"}
 )
 #: A piece with fewer letters and digits than this names nothing on its own.
 _SHORTEST_PIECE = 3
@@ -392,6 +524,9 @@ def _substitute(text: str, spans: list[Span], allocator: _TokenAllocator) -> _Ma
     plain_original: list[int] = []
     cursor = 0
     written = 0
+    allocator.expect(
+        text[span.start : span.end] for span in sorted(spans) if span.entity_type == "PERSON"
+    )
     for span in sorted(spans):
         plain_masked.append(written)
         plain_original.append(cursor)
@@ -433,18 +568,24 @@ def _remember(
     entity_type: str,
     *,
     trusted: bool,
+    opening: dict[str, str] | None = None,
 ) -> None:
     """Add a value to the known values, with the parts of it that identify on their own.
 
-    The forms of a person's surname go to `forms`, read as :func:`skeleton` reads them.
+    The forms of a person's surname go to `forms`, and those that may open a sentence to
+    `opening`, each read as :func:`skeleton` reads them.
     """
     known.setdefault((value.strip(), folds(entity_type)), (value, entity_type))
     for part in known_parts(value, entity_type, trusted=trusted):
         known.setdefault((part, folds(entity_type)), (part, entity_type))
     for part in person_parts(value, entity_type):
         known.setdefault((part, folds("PERSON")), (part, "PERSON"))
-    for form in known_forms(value, entity_type, trusted=trusted):
-        forms.setdefault(skeleton(form), entity_type)
+    inside, opening_keys = form_keys(value, entity_type, trusted=trusted)
+    for key in inside:
+        forms.setdefault(key, entity_type)
+    if opening is not None:
+        for key in opening_keys:
+            opening.setdefault(key, entity_type)
 
 
 def _mask_stage1(
@@ -454,6 +595,10 @@ def _mask_stage1(
     allowlist: Allowlist | None,
     haystack: Haystack,
     pseudonyms: Pseudonyms | None = None,
+    *,
+    view: View | None,
+    enabled: set[str],
+    institutions: Institutions,
 ) -> _Masking:
     """Resolve the guards' detections, hand out stable tokens and substitute them.
 
@@ -469,32 +614,44 @@ def _mask_stage1(
 
     The parts of a value that point to the same thing on their own are known values too: the
     surname of a person, the handle in a link to a profile. The forms of a surname, its cases the
-    stem gives, are masked as whole words where a capital tells a name. See
-    :mod:`polanon._known_parts`.
+    stem gives, are masked as whole words where a capital tells a name, and at the start of a
+    sentence in a case one may open with. See :mod:`polanon._known_parts`.
 
     A token the mapping already holds is left whole: neither a detection nor a known value cuts
     into it, and a detection that runs past it keeps what lies outside.
+
+    A span that a guard only adds (:data:`~polanon.types.ADDED_SOURCE`) may join a name that would
+    be masked without it into a longer value. The name is a known value all the same, here and in
+    the mapping: "Wojnar razem" alone left the "Wojnar" of another line, or of the conversation's
+    next message, in the clear.
+
+    The names of courts, prosecutors' offices and public authorities are made readable before
+    anything else is resolved, as `institutions` asks (see :mod:`polanon.institutions`). A value
+    masked elsewhere in the text or the conversation is masked inside one all the same, as every
+    known value is: "Rzeszowie" where somebody lives makes the court's "Rzeszowie" a token too.
+    So is the town of such a name that is a place masked elsewhere in another case: "84-230
+    Rumia" makes the "Rumi" of "Urząd Miasta Rumi" a place, with a token of its own, since the
+    token restores the case the text wrote.
     """
     tokens = _masked_already(text, existing_mapping)
     detected = _outside(detected, tokens, text)
     if allowlist is not None:
         detected = allowlist.drop_allowed(detected, text)
-    merged = merge_spans(detected, text)
-    stray = _stray_pieces(merged, detected, text)
-    merged = _one_type_per_value(
-        [span for span in merged if (span.start, span.end) not in stray], text
-    )
+    detected = without_institutions(detected, text, view, institutions, enabled)
+    merged = _resolved(detected, text)
 
     known: dict[tuple[str, bool], tuple[str, str]] = {}
     forms: dict[str, str] = {}
+    opening: dict[str, str] = {}
     for token, value in existing_mapping.items():
-        entity_type = type_of(token)
+        entity_type = held_type(token)
         if entity_type is not None and value != token:
-            _remember(known, forms, value, entity_type, trusted=False)
-    for span in merged:
+            _remember(known, forms, value, entity_type, trusted=False, opening=opening)
+    absorbed = _absorbed(merged, detected, text, tokens, haystack)
+    for span in merged + absorbed:
         value = text[span.start : span.end]
         trusted = span.score >= _TRUSTED_SCORE
-        _remember(known, forms, value, span.entity_type, trusted=trusted)
+        _remember(known, forms, value, span.entity_type, trusted=trusted, opening=opening)
     for login in logins_of(text, known.values()):
         known.setdefault((login, folds("PERSON")), (login, "PERSON"))
     occupied = [(span.start, span.end) for span in merged] + tokens
@@ -508,10 +665,18 @@ def _mask_stage1(
     occurrences = matches + [
         found for found in placement.crossing if not held.overlaps(found[0], found[1])
     ]
-    for value, _ in known.values():
-        forms.pop(skeleton(reading(value)), None)  # a known value is masked as one
+    if forms or opening:
+        for value, _ in known.values():
+            key = skeleton(reading(value))  # a known value is masked as one
+            forms.pop(key, None)
+            opening.pop(key, None)
     taken = occupied + [(start, end) for start, end, _ in occurrences]
     occurrences += form_matches(haystack, forms, taken, capital_tells_a_name)
+    occurrences += form_matches(haystack, opening, taken, capital_opens_a_sentence)
+    places = [value for value, entity_type in known.values() if entity_type == "LOCATION"]
+    taken = occupied + [(start, end) for start, end, _ in occurrences]
+    towns = towns_of_places(text, view, institutions, places, taken)
+    occurrences += [(start, end, "LOCATION") for start, end in towns]
     found = kept + [Span(start, end, kind, 0.9, "known_value") for start, end, kind in occurrences]
     spans = merge_spans(found, text)
     # An occurrence that crosses another keeps a piece of itself as well, and a piece of a letter
@@ -521,7 +686,57 @@ def _mask_stage1(
     spans = [span for span in spans if (span.start, span.end) not in stray]
 
     reserved = (base_token(match) for match in CASED_TOKEN_RE.finditer(text))
-    return _substitute(text, spans, _TokenAllocator(existing_mapping, reserved, pseudonyms))
+    masking = _substitute(text, spans, _TokenAllocator(existing_mapping, reserved, pseudonyms))
+    for span in absorbed:
+        masking.allocator.allocate(text[span.start : span.end], span.entity_type)
+    return masking
+
+
+def _resolved(detected: list[Span], text: str) -> list[Span]:
+    """Return the guards' detections merged, without stray pieces, each value of one type."""
+    merged = merge_spans(detected, text)
+    stray = _stray_pieces(merged, detected, text)
+    return _one_type_per_value(
+        [span for span in merged if (span.start, span.end) not in stray], text
+    )
+
+
+def _absorbed(
+    merged: list[Span],
+    detected: list[Span],
+    text: str,
+    tokens: list[tuple[int, int]],
+    haystack: Haystack,
+) -> list[Span]:
+    """Return what the text would be masked with but for the spans only added, where they differ.
+
+    `merged` is what `detected` came to with them. A detection that would have given way to a value
+    of the same text, "Jan" to "Jan Kowalski", gives way here too: remembered, it would mask every
+    "Jan" of the conversation. It never gives way to a value the mapping brought, which an earlier
+    message may hold only because a span was added there: "Busk" gave way to a "Busk Zdrojowy" that
+    without the arbiter nobody would know, and went out on its own in the message after. Most texts
+    hold no such span.
+    """
+    without = [span for span in detected if span.source != ADDED_SOURCE]
+    if len(without) == len(detected):
+        return []
+    standing = _resolved(without, text)
+    places = {(span.start, span.end, span.entity_type) for span in merged}
+    differing = [
+        span for span in standing if (span.start, span.end, span.entity_type) not in places
+    ]
+    if not differing:
+        return []
+    known: dict[tuple[str, bool], tuple[str, str]] = {}
+    for span in standing:
+        trusted = span.score >= _TRUSTED_SCORE
+        _remember(known, {}, text[span.start : span.end], span.entity_type, trusted=trusted)
+    occupied = [(span.start, span.end) for span in standing] + tokens
+    placement = place_known_values(
+        text, haystack, known.values(), occupied, absorb=True, cross_occupied=True
+    )
+    covered = Ranges((start, end) for start, end, _ in placement.matches)
+    return [span for span in differing if not covered.overlaps(span.start, span.end)]
 
 
 def _run_stage1(
@@ -531,12 +746,23 @@ def _run_stage1(
     existing_mapping: dict[str, str],
     allowlist: Allowlist | None,
     pseudonyms: Pseudonyms | None = None,
+    institutions: Institutions = "readable",
 ) -> _Masking:
     """Detect, merge, find every known value and substitute: all of stage 1, in one thread."""
     view = detection_view(text)
     detected = detect(text, view, enabled, guards)
     haystack = Haystack.of(text, view)
-    return _mask_stage1(text, detected, existing_mapping, allowlist, haystack, pseudonyms)
+    return _mask_stage1(
+        text,
+        detected,
+        existing_mapping,
+        allowlist,
+        haystack,
+        pseudonyms,
+        view=view,
+        enabled=enabled,
+        institutions=institutions,
+    )
 
 
 def _apply_findings(
@@ -544,6 +770,7 @@ def _apply_findings(
     findings: list[JudgeFinding],
     enabled: set[str],
     allowlist: Allowlist | None,
+    institutions: Institutions = "readable",
 ) -> None:
     """Mask what the judge flagged on top of stage 1, by the rules stage 1 uses for known values.
 
@@ -556,22 +783,34 @@ def _apply_findings(
     Small models often quote overlapping pieces of one name. Findings that overlap are resolved as
     two detections are, by :func:`~polanon.types.merge_spans`: masking only the longer one sent the
     first name of "Ngozi Okonkwo-Brzęczyszczykiewicz z kancelarii ..." in the clear.
+
+    The names of courts, prosecutors' offices and public authorities stay as stage 1 left them: a
+    finding placed inside one is dropped as a guard's detection would be.
+
+    A finding quoted with the quotation marks around it is the name between them, as a guard's
+    detection is (see :mod:`polanon._quotes`): "„Zorzabud”" masks every "Zorzabud" of the text,
+    and the marks stay outside the token.
     """
-    wanted = [
-        (finding.text.strip(), finding.entity_type)
+    named = [
+        (unquoted(finding.text.strip()), finding.entity_type)
         for finding in findings
-        if finding.entity_type in enabled
-        and len(finding.text.strip()) >= MIN_FINDING_CHARS
-        and CASED_TOKEN_RE.search(finding.text) is None
-        and (allowlist is None or not allowlist.exempts(finding.entity_type, finding.text))
+        if finding.entity_type in enabled and CASED_TOKEN_RE.search(finding.text) is None
+    ]
+    wanted = [
+        (text, entity_type)
+        for text, entity_type in named
+        if len(text) >= MIN_FINDING_CHARS
+        and (allowlist is None or not allowlist.exempts(entity_type, text))
     ]
     masked = masking.masked
-    haystack = Haystack.of(masked, detection_view(masked))
+    view = detection_view(masked)
+    haystack = Haystack.of(masked, view)
     placement = place_known_values(masked, haystack, wanted, _token_ranges(masked))
     found = [
         Span(start, end, entity_type, 0.5, "judge")
         for start, end, entity_type in placement.matches + placement.crossing
     ]
+    found = without_institutions(found, masked, view, institutions, enabled)
     replaced = merge_spans(found, masked)
     parts: list[str] = []
     cursor = 0
@@ -598,6 +837,7 @@ async def anonymize(
     judge_fallback: JudgeFallback = JudgeFallback.SEND_STAGE1,
     allowlist: Allowlist | None = None,
     pseudonyms: Pseudonyms | None = None,
+    institutions: Institutions = "readable",
 ) -> AnonymizationResult:
     """Mask sensitive data in `text` and return the masked text plus the token mapping.
 
@@ -611,6 +851,8 @@ async def anonymize(
         allowlist: public names left unmasked when a guard or the judge flags them as a name.
         pseudonyms: computes stable tokens, the same in every call; tokens are numbered per
             conversation without it.
+        institutions: what the names of courts, prosecutors' offices and public authorities
+            become; see :data:`polanon.institutions.Institutions`.
 
     Returns:
         An `AnonymizationResult` whose `mapping` contains both inherited and newly allocated tokens.
@@ -623,7 +865,7 @@ async def anonymize(
     # caller's event loop for as long as it takes, which on a shared server means every other
     # request waits behind one long document.
     masking = await asyncio.to_thread(
-        _run_stage1, text, enabled, guards, existing_mapping, allowlist, pseudonyms
+        _run_stage1, text, enabled, guards, existing_mapping, allowlist, pseudonyms, institutions
     )
     if judge is None:
         return masking.result()
@@ -638,7 +880,7 @@ async def anonymize(
             raise JudgeError(f"judge {judge.name!r} failed: {type(exc).__name__}") from None
         masking.judge_failed = True
     else:
-        _apply_findings(masking, findings, enabled, allowlist)
+        _apply_findings(masking, findings, enabled, allowlist, institutions)
     return masking.result()
 
 
@@ -650,10 +892,13 @@ def _anonymize_stage1(
     existing_mapping: dict[str, str],
     allowlist: Allowlist | None = None,
     pseudonyms: Pseudonyms | None = None,
+    institutions: Institutions = "readable",
 ) -> AnonymizationResult:
     """Run stage 1 in the calling thread with no event loop, for ``Anonymizer.anonymize_sync``.
 
     It never touches asyncio, so it works whether or not a loop is running in this thread, which is
     the case in a notebook or an async web handler that calls synchronous code.
     """
-    return _run_stage1(text, enabled, guards, existing_mapping, allowlist, pseudonyms).result()
+    return _run_stage1(
+        text, enabled, guards, existing_mapping, allowlist, pseudonyms, institutions
+    ).result()

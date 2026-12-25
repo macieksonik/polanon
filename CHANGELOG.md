@@ -30,6 +30,636 @@ only for a change that breaks something, as CONTRIBUTING.md describes.
   a distorted, capitalised first-name token stands in front of it. Street
   addresses, dotted abbreviations and form labels stay as they are.
 
+## [0.5.2] - 2026-12-20
+
+A patch release with fixes to what 0.5.1 masks, found in the text of a CV: an address took the
+start of the next sentence, or of the next line, behind its token, a house number after the
+street in a form's field went out as written, and with the list of well-known names a programming
+language in a Polish case was masked as a place or a person. The `arbiter` extra also installs
+again a `tokenizers` it can read with. No type is new and the tokens are those of 0.5.1. On
+OpenPII's test part one value more, a house number, is masked whole in every configuration:
+3,765 of 5,255 with `pl_core_news_md`, 4,032 with the arbiter and 4,969 with the arbiter and
+its judge, with the false alarms 0.5.1 had, 299, 256 and 256. KPWr, the streets of TERYT, the 13
+sample documents and the agent's calls score as in 0.5.1.
+
+### Fixed
+
+- **An address ends at the dot that ends its sentence.** "mieszkam przy ul. Lipowej 5. Od 5 lat
+  pracuję jako księgowy" went out as "mieszkam przy <ADRES_1> lat pracuję jako księgowy", with
+  "ul. Lipowej 5. Od 5" behind the token: the start of the next sentence was masked with the
+  address, and the model never read it. The rule that reads a number with a dot in a street's
+  name, "ul. 83. Pułku Strzelców", took the house number and its full stop for such a number,
+  the capitalised word after it for the next word of the name, and the first number of the next
+  sentence for the house number: "Od 2019 roku", "Mam 2 dzieci", "W 2019 roku", "Na 3 piętrze".
+  A number with a dot now belongs to a street's name only before a word such a number counts:
+  a military unit, with its adjective if any, or a month, which is what GUS's TERYT register has
+  there: "ul. 83. Pułku Strzelców 7", "ul. Żołnierzy 8. Dywizji 5", "rondo 58. Lotniczego Pułku
+  Szkolnego 3", "ul. Ofiar 13. Grudnia 5". The dot of a flat number is read as before, "ul.
+  Lipowa 5 m. 3", "ul. Lipowa 5 lok. 2". Every street of the register, written with a house
+  number in the benchmark's three ways, is masked as it was, and with a sentence after it none
+  of those 151,536 addresses runs on into the sentence, where 40,787 did. No address changes in
+  the 9,290 Polish texts of OpenPII's validation split or in KPWr, and the 13 sample documents
+  score as they did.
+- **An address ends where its line ends.** A CV has the address on a line of its own, and "ul.
+  Lipowa 5" with "Od 2019 roku pracuję" on the next line went out as one address that ran on to
+  the "2019". With "PESEL 44051401359" on the next line the whole PESEL was masked as part of
+  the address, with "Tel 600 100 200" the first group of the phone number, and with "Kraków
+  30-001" the town and the first two digits of the postcode. Here the house number was read as
+  the day number of a name such as "3 Maja", the first word of the next line as the next word
+  of the name, and the number after it as the house number. A day number that ends its line now
+  belongs to the name only before the words a number counts, the same units and months as
+  above, so a name a PDF breaks after its number is still read whole: "ul. Konstytucji 3" and
+  "Maja 5" on the next line. On one line nothing changes. Of the register's 151,536 addresses
+  with a line of text after them, none runs on into that line, where 67,306 did.
+- **A house number after the street in a form's field is masked with it.** "Ulica: Lipowa 5"
+  went out as "Ulica: <ADRES_1> 5": the field's rule read the street's name and stopped, and
+  the number was masked only in a field of its own, "Numer domu: 5". It is read with the street
+  now, with a flat number or "nr" if any: "Ulica: Lipowa 5A/3", "Ulica: Lipowa nr 5", "street:
+  Lipowa 5". A number that runs on into a dotted one, "Ulica: Lipowa 5.2.1", is none. In the
+  9,290 Polish texts of OpenPII's validation split eight streets gain their house number and
+  nothing masked before goes out; on the 1,000 texts of the benchmark's test part one more
+  value is masked whole in every configuration measured, 3,765 of 5,255 with `pl_core_news_md`
+  where 0.5.1 had 3,764, with the same 299 spans outside the annotations. KPWr, the 13 sample
+  documents and the agent's calls score as they did.
+- **A programming language or a programmer's tool in a Polish case goes out as written.** With
+  the spaCy model and the list of well-known names, as the gateway uses them, "Bibliotekę
+  napisałem w Pythonie" went out as "w <MIEJSCE_1>", "dzięki Pythonowi" as "dzięki <OSOBA_1>",
+  and so did "w Ruście", "w Djangu", "w Reakcie", "w Bashu", "w Postgresie", "na Kubernetesie"
+  and "w PyTorchu": the model reads a declined foreign name as a place, a person or a company,
+  and none of them was on the list. `WELL_KNOWN_NAMES` now holds 74 names of languages,
+  frameworks, databases and tools, Python, Java, JavaScript, Rust, Django, React, PostgreSQL,
+  Git, Kubernetes and AWS among them. Left out are those that name a person or a place in
+  Poland in one of their forms: Kotlin is a village near Jarocin, Ruby, Pascal, Haskell and
+  Julia are first names, Kafka and Jenkins surnames, "Perla" is a woman's name and "Fedora" the
+  genitive of Fedor. A town in the same sentence is masked as before, "Programuję w Pythonie w
+  <MIEJSCE_1>", and so is a person the name guard finds, "pan Python" or "Jan Rust". Without the
+  list nothing changes.
+- **An allowed name matches the forms a thing's name has.** `Allowlist` declined a name as a
+  man's first name is declined, so "na Linuxie" stayed readable and "na Linuksie" was masked.
+  A name in "-x" is now read with "ks" too ("Linuksa", "Wiksie", "Nginksie"), a name in "-o"
+  after a consonant is declined ("Djanga", "Djangu", "Trellem"), a masculine name has its
+  genitive in "-u" ("JavaScriptu") and "React" its "Reakcie", and of a name of several words the
+  last one is declined: "do Home Assistanta" went out as "do <MIEJSCE_1>" and "z Hugging Face'a"
+  as "z <OSOBA_1>". This holds for a caller's own names as well. The 13 sample documents and the
+  agent's calls score as in 0.5.1, in every mode.
+- **The `arbiter` extra installs a `tokenizers` the arbiter can read with.** `tokenizers` 1.0.0,
+  out on 15 December 2026, no longer has the calls polanon reads FastPDN's tokenizer with, and
+  `pip install "polanon[arbiter]"` took it, the extra asking only for 0.19 or later. The checks
+  `default_guards(arbiter=True)` makes at the start passed, the package being there, and masking
+  the first text failed with "'tokenizers.Tokenizer' object has no attribute
+  'enable_truncation'"; the gateway's `--arbiter` builds the same guards. The extra now asks for
+  `tokenizers>=0.19,<1`. An installation made before that day has an older `tokenizers` and
+  reads as it did; one made since is mended by this release or by `pip install "tokenizers<1"`.
+
+## [0.5.1] - 2026-12-15
+
+A patch release with three fixes to what 0.5.0 masks, each found after it went out: a parcel's
+number after "na działce" and "działek" went out as written, a court named in Polish quotation
+marks went out as two companies, and with the spaCy model the label "KW" before a land register's
+number went out as a company. No type is new and the tokens are those of 0.5.0; with stable
+tokens, a name that 0.5.0 masked together with its quotation marks now has the token of the name
+alone. On OpenPII's test part polanon masks what it masked, 3,764 of 5,255 values whole with
+`pl_core_news_md`, 4,031 with the arbiter and 4,968 with the arbiter and its judge, with fewer
+false alarms, since a label is no longer masked with its value: 299, 256 and 256, where 0.5.0 had
+305, 262 and 276. KPWr, the 13 sample documents and the agent's calls score as in 0.5.0.
+
+### Fixed
+
+- **A parcel's number is masked after "działce" and "działek".** "Dom stoi na działce nr 123/4",
+  "na działce 123/4", "na działce ewidencyjnej nr 123/4" and "sprzedaż działek nr 12/3 i 12/4"
+  went out as written. The recognizer read the word as "działk" and an ending, and two of its
+  forms have no "k" after the "ł": "działce", the dative and the locative, and "działek", the
+  genitive of the plural. Both are read now, typed without the Polish letter too, "na dzialce nr
+  123/4", and in the reversed order, "numery działek 45/6 i 45/7". What makes a number a parcel's
+  is as in 0.5.0: the word for a number before it, or a slash in a number right after the word.
+  A bare number is none, so "na działce 1200 m2", "na działce stoi 5 domów" and "z 20 działek 12
+  jest zabudowanych" stay as written.
+- **A parcel's number is masked in more of the ways it is written.** With the register next to
+  the word for a number or to the word "działka": "działka o numerze ewidencyjnym 123/4",
+  "działka nr ew. 123/4", "nr ewid.", "nr geod.", "na działce ew. nr 245", "działka oznaczona w
+  ewidencji gruntów numerem 123/4". After more of the words that describe a parcel: "działka
+  niezabudowana nr 123/4", "sąsiednia", "rekreacyjna", "inwestycyjna", "drogowa", "ogrodowa",
+  "gminna". After a colon and in a bracket: "Działka: 123/4", "Działka: nr 123/4", "działka (nr
+  123/4)". After the abbreviation with the register or without its dot, "dz. ewid. nr 123/4",
+  "dz. nr ew. 123/4", "dz nr 123/4", and in the reversed order with the register, "numer
+  ewidencyjny działki: 245", "nr ewid. działki: 123/4". And every number of a list, where 0.5.0
+  took the first: "na działkach 12/3, 12/4 i 15/1", each with its slash, "działki nr 12/3, nr
+  12/4 i nr 15/1", "między działkami 245/3 a 245/4" and, in capitals, "DZIAŁEK NR 12/3 I 12/4".
+  Of the 40,414 texts kept for the benchmarks three are masked otherwise than by 0.5.0, each at
+  a parcel's number in a public notice: "działce ew. nr" twice, "na działkach o nr geodezyjnym"
+  once. OpenPII, KPWr, the 13 sample documents and the agent's calls score as they did.
+- **What follows a parcel's number is not taken for one more parcel.** In "Działka nr 123/4,
+  1500 m2, cena 250 000 zł" 0.5.0 read "1500" as the second parcel of a list, and in "pow. dz.
+  800 m2" it read the area as a parcel. A masked value is masked wherever it appears again, so
+  every "1500" and "800" further on went with them. A number that no word for a number
+  announces, which is every number of a list but its first and a number right after "działka"
+  or "dz.", is now read for what else it may be: an area ("1500 m2", "800 mkw"), an amount
+  ("250 000 zł", "250 tys."), a year with its word ("2024 r."), a date with slashes
+  ("15/03/2024"), a share ("1/2 udziału", "udział w działce 1/2"), a part of a hectare ("działka
+  1/2 ha") and, alone after the word, "24/7" and "50/50". The number right after "nr", "numer"
+  or "ozn." is a parcel's whatever follows it, as it was, and so is a number with a slash that
+  is no part of a whole: "działka 123/4 567 m2".
+- **A court, a prosecutor's office or a public authority named in quotation marks stays
+  readable.** The Polish model reads a quotation mark as a letter of the name next to it: of
+  "Pismo kieruję do sądu „Sąd Rejonowy, I Wydział Cywilny”." it found "„Sąd Rejonowy" and "I
+  Wydział Cywilny”", each one character past the court's name, so the court went out as
+  "<FIRMA_1>, <FIRMA_2>", and as "„Sąd Rejonowy, <FIRMA_1>" where the model found the department
+  alone. The marks around a name, „…”, »…«, ‚…’ and the ways other languages and a keyboard write
+  them, are now left out of what a guard found once the guard, its ML filter and the arbiter are
+  done, so the name is read as it is without them: both sentences go out as written, the town of
+  a quoted name is still masked as a place, "„Sądu Rejonowego w <MIEJSCE_1>, I Wydział Cywilny”",
+  and with `institutions="masked"` the court is masked as one without the marks is, "„<FIRMA_1>,
+  <FIRMA_2>”". A name in straight quotes was readable already, and so was one without any.
+- **No quotation mark around a name goes into its token, and the name is masked where it stands
+  without the marks too.** A value kept with its marks is another value than the name: of
+  "Fakturę wystawiła firma „Zorzabud”. Zorzabud nie odpowiada na wezwania." the model found
+  "„Zorzabud”", which went out as "<FIRMA_1>", and the "Zorzabud" after it went to the model as
+  written. Both go out as "<FIRMA_1>" now, and the marks stay in the text, "„<FIRMA_1>”", so the
+  answer restores to what was written. This holds for a person, an organisation, a place and the
+  judge's context, from every guard, a custom one too, and for a finding the judge quotes with
+  its marks. A mark stays in a name only with the one it pairs with: "Spółdzielnia Mieszkaniowa
+  „Zorza”" and "„ABC” Sp. z o.o." are masked whole, as registers write them. An identifier, an
+  address or a secret is masked as its guard found it, and what the denylist names or a mapping
+  already holds letter for letter, as before. With stable tokens a quoted name gets the token it
+  has without the marks. With the arbiter the same sentences went out worse, "Wyrok wydał
+  <FIRMA_1>”." with the opening mark in the token and the closing one left behind; they go out
+  the same way now.
+- **A party of a contract defined in quotation marks is not masked as a company.** "zwany dalej
+  „Wykonawcą”" went out as "zwany dalej <FIRMA_1>": the spaCy guard drops the parties of a
+  contract, the labels of a form and a lowercase adjective that the model takes for names, and
+  it read none of them through the marks. It does now, so "„Wykonawcą”", "(dalej: „Sprzedawca”)"
+  and "„Zamawiającym”" go out as written. A quoted word that is on no list and that the model
+  still takes for a company, "„Kredytobiorcą”", is masked as before, and now as the word alone,
+  so the same form further down the text is masked with it. The three fixes for quotation marks
+  change no score: on OpenPII's test part, KPWr, the 13 sample documents and the agent's calls
+  each is the one of 0.5.0, with the arbiter too.
+- **The label of a land register's number is not masked as a company.** With the spaCy guard
+  "Nieruchomość, KW nr AB1C/00012345/4, jest obciążona hipoteką." went out as "Nieruchomość,
+  <FIRMA_1> <KW_1>, jest obciążona hipoteką." and "Numer KW: AB1C/00012345/4." as "Numer
+  <FIRMA_1>: <KW_1>.": the Polish model took "KW nr" and "KW" for a company, the mapping kept
+  it as one, and the check of a model's answer reported the "KW" of the answer as personal data
+  it had made up. "KW", "EKW", the word for a number in its cases and the section a register is
+  cited with are read as labels now: "KW nr", "nr KW", "Numer KW:", "KW o numerze", "EKW nr" and
+  "w dziale IV KW nr" go out as written, with the number masked as it was, "Nieruchomość, KW nr
+  <KW_1>, jest obciążona hipoteką." and "Numer KW: <KW_1>.". So does a label written with the
+  dash or the slash of a form, "KW – AB1C/00012345/4" and "KW/nr:", and the register's name
+  written with capitals: of "Odpis z Księgi Wieczystej KW Nr AB1C/00012345/4" the model read a
+  company from "Wieczystej" on, "Odpis z Księgi <FIRMA_1> <KW_1>", and "Księga Wieczysta nr"
+  went out as a place. "Wieczysta" is a label only after "księga": alone it is the name of a
+  street, and is masked as before. A company called KW is written with its legal form, and "KW
+  sp. z o.o." and "KW S.A." are masked as they were, by the rules for companies; "KW Trans" and
+  "Spółka KW" are companies still, and a bare "KW", in "Proszę o odpis z KW." or the cash
+  voucher of "dokument KW 12/2026", is none. Of 2,800 sentences written around a register's
+  number, 140 ways to write its label in twenty sentences, 0.5.0 masked a label in 1,024. None
+  is masked now, in either mode, with the ML filter off or with the arbiter.
+- **A label is not masked with the value a rule found next to it.** The Polish model reads a
+  label and the value after it as one name. The rule that knows the value took it, and what the
+  model's span covered besides, the label, went out as a token of its own. That is how "KW nr"
+  became a company, and in the texts kept for the benchmarks it happened to other labels:
+  "rachunek IBAN" before an account went out as "rachunek <FIRMA_1> <IBAN_1>", "Adres –" before
+  an address as "<FIRMA_1> – <ADRES_1>", "e-mail" before a mailbox as "<FIRMA_1> <EMAIL_1>",
+  "Numer NIP:" before the number as "<MIEJSCE_1>: <NIP_1>", the title "Inż" before a person as
+  "<FIRMA_1> <OSOBA_1>". A span of which only the words of a form are left, once what a surer
+  guard found in it as another type is taken out, is dropped now. The spaCy guard does so in
+  every mode and with its ML filter off, and the arbiter does the same. The dash of a form is
+  no word of a label either: "Nazwisko –" and "ulica –" were masked as a person and a place. A
+  span that holds a name beside the value is masked as before, "Lindqvist PESEL 50810112354"
+  still hides the person, and so is one that another guard read as the same type. Of the 40,071
+  texts kept for the benchmarks, OpenPII's Polish rows, KPWr, WikiANN, three smaller sets and
+  the 13 sample documents, 50 go out differently with the spaCy guard and 40 with the arbiter:
+  in each a label is no longer masked, and every value is masked as it was. On
+  OpenPII's 1,000 texts polanon masks every value it masked before, with 299 spans outside the
+  values instead of 305, 425 instead of 433 with the ML filter off, 858 instead of 867 in
+  paranoid mode and 256 instead of 262 with the arbiter; with the judge 287 and 256, where
+  0.5.0 measured again beside it gives 306 and 276. KPWr, the 13 sample documents and the
+  agent's calls score as before, and in paranoid mode the agent's calls carry 266 tokens that
+  hide nothing instead of 267. The README's headline numbers, its chart and its demo are
+  measured again for this release.
+
+### Changed
+
+- **`WELL_KNOWN_NAMES` holds "Word" and "MIT".** With the list, as the gateway uses it, "Word
+  wraca zamaskowany" went out as "<OSOBA_1> wraca zamaskowany", "do Worda" as "do <FIRMA_1>" and
+  "na licencji MIT" as "na licencji <FIRMA_1>", after which a "Mit" that opened a sentence, the
+  myth, went out as the same company. Neither is a first name. A person of either name whom the
+  name guard finds, "pani Word" or "Jan Mit", stays masked, as "pani Płatnik" does; a "Mita" or a
+  "Word" that only the language model takes for somebody now goes out as written. "Claude" is
+  still not on the list, since it is a first name too: "ChatGPT, Claude czy Gemini" goes out with
+  "<OSOBA_1>" for the model, and "Claude Code" as written.
+
+## [0.5.0] - 2026-12-14
+
+A minor release, since masked text changes: six new types are masked by default and their labels
+are built in, the names of courts, prosecutors' offices and public authorities stay readable, and a
+surname written alone goes out as its person's token with a part, `<OSOBA_1:nazwisko:celownik>`.
+"Upgrading to 0.5" in the README says what that means for code with a token pattern of its own, for
+custom guards and for a search index built with 0.4; stable tokens are those of 0.4, and
+`--institutions masked` and `--skip` bring the old masking back on the command line and in the
+gateway. Documents come
+in and go out in their own format with the `docs` and `ocr` extras, the mapping can be kept in a
+key file encrypted under a password, a replacement report lists what was masked, and the gateway
+answers the browsers and browser extensions its operator names. On OpenPII's test part polanon
+masks 3,764 of 5,255 values whole with `pl_core_news_md`, 4,031 with the arbiter and 4,968 with the
+arbiter and its judge, as 0.4.8 did, each with one false alarm fewer: 305, 262 and 276. KPWr scores
+as in 0.4.8, and of the agent's calls, nine now with a court's summons, 2 of 284 values get through.
+
+### Security
+
+- **The gateway refuses a call from a web page it was not told to answer.** A request with an
+  `Origin` header that `--cors-origin` does not name gets a 403, and nothing is sent. A page open
+  in the operator's browser could send a call without a preflight, as `text/plain`, and spend the
+  key the gateway holds for its provider, even though it could not read the answer. Clients that
+  are not browsers send no origin, and are served as before.
+- **The provider's CORS headers no longer reach the client.** OpenRouter, for one, answers with
+  `access-control-allow-origin: *`, which the gateway passed on with every answer that was not
+  streamed, and which would have doubled the gateway's own. The browser's `Origin` and `Referer`
+  no longer go on to the provider either.
+
+### Added
+
+- **Land registers, land parcels and case numbers are masked**, as three new types on by default.
+  `LAND_REGISTER`, token `<KW_1>`: a land register (księga wieczysta) number, "WA1M/00012345/1",
+  found anywhere when its check digit is right (the court code and the eight digits weighted 1,
+  3, 7 in turn, the sum modulo 10), in lowercase or with the slashes spaced too, and after "KW" or
+  "księga wieczysta" with any check digit, since a typo still points at the property; a register
+  from before the electronic one, a plain number, only after "księga wieczysta nr", because "KW nr
+  1234" is also a cash voucher. `PARCEL`, token `<DZIALKA_1>`: a parcel's number after "działka
+  nr", "działka ewidencyjna oznaczona numerem", "dz. ew." or "nr działki", every number of a list
+  ("działki nr 12/3, 12/4 i 15/1"), a number with a slash right after "działka", and a parcel's
+  full identifier from the land register, "146501_8.0101.123/4". A parcel number without a slash
+  needs three digits: a masked value is masked wherever it appears again, and "działka nr 12"
+  would take every later "12" with it. `CASE_NUMBER`, token `<SYGNATURA_1>`: a court case number
+  with its department's Roman numeral, "I C 1234/25", "II AKa 12/24", "I Nc-e 1234/25", "II SA/Wa
+  123/23"; after "sygn. akt" or "sygnatura" one without it as well, a bailiff's "Km 123/24" or the
+  Constitutional Tribunal's "K 12/23"; a prosecutor's "PR 1 Ds. 1234.2024"; and a notarial deed's
+  "Repertorium A nr 1234/2024". On OpenPII and KPWr, the 13 sample documents and the agent's calls
+  nothing masked or left changes.
+
+- **A bailiff's case number is masked without "sygn."**, as courts and lawyers often write it:
+  "egzekucję w sprawie Km 1532/23", "sprawa egzekucyjna KM 1532/23" and "Kmp 12/20" go out as
+  `<SYGNATURA_1>`, as they did only after "sygn.", "sygn. akt" or "sygnatura". The bailiff's
+  registers that the regulation on bailiffs' offices names, "Km", "Kmp", "Kms", "GKm" and "Kmn",
+  and the journal of the other letters, "Kmo", tell the number by themselves: written with their
+  capital, the letters after it in either case, before a number and a year of two or four digits
+  on the same line, and not right after a number, since "150 KM" is a car's power and "15 Km" a
+  distance. In lowercase, "km" is a kilometre unless a word that names a case stands right before
+  it: "sygn. km 1532/23", "w sprawie km 1532/23", "egzekucja km 1532/23", "komornik km 1532/23".
+  "15 km/h", "120 Km/h", "Km 5/2", "150 KM 03/2021" and "str. 12/24" stay as written. OpenPII,
+  KPWr, the 13 sample documents and the agent's calls are masked as before.
+
+- **GPS coordinates, KSeF invoice numbers and offices' case references are masked**, as three new
+  types on by default. `COORDINATES`, token `<GPS_1>`: a point's latitude and longitude to the
+  third decimal or finer, about a hundred metres, which points at a house: a pair of decimals,
+  "50.0413, 21.9990", with the hemispheres' letters or degree signs, "50.0413N 21.9990E", in
+  degrees, minutes and seconds or in decimal minutes, "50°02'28.7"N 21°59'56.4"E", "N 50°02.478'
+  E 021°59.940'", in a map's link, "maps?q=50.0413,21.9990", "@50.0413,21.9990,17z", and under
+  keys of their own, `"lat": 50.0413, "lng": 21.9990`, where, as in "mlat=…&mlon=…", each number
+  is masked apart and the keys stay readable. After "GPS", "współrzędne", "lokalizacja" or
+  "lat/lng" a Polish decimal comma and a space alone between the numbers are taken too, "50,0413
+  21,9990". A latitude is within 90 degrees and a longitude within 180; two decimals, degrees and
+  minutes alone, a pair in a list of numbers, "0.1234, 0.5678, 0.9012", and a pair before a
+  currency, "1.200, 3.400 zł", are no point. `KSEF`, token `<KSEF_1>`: an invoice's number in the
+  National e-Invoice System, "5260000005-20250626-0A1B2C3D4E5F-F9", masked whole with the seller's
+  NIP it starts with, found anywhere when its checksum is right (the CRC-8 of its first 32
+  characters with the polynomial 0x07 and the initial value 0x00, as the Ministry of Finance
+  documents the number) and after "KSeF" with any checksum. `CASE_REFERENCE`, token
+  `<ZNAK_SPRAWY_1>`: an office's case reference in the shape the uniform filing plan (JRWA) gives
+  it, the department's symbol, the class of three or four digits, the case's number, the year and
+  the clerk's initials, "GK.6730.123.2024.AB", "OR.0012.3.2024", "ZP.271.1.2024", found anywhere,
+  and after "znak sprawy", "nasz znak", "wasz znak" or "znak:" in lowercase, without the
+  department or with a two-digit year as well. The 13 sample documents, the agent's calls and KPWr
+  give the same results as before. On OpenPII one point its annotations leave out, "(50.061,
+  19.938)", is masked as well: one more span outside the values in each configuration measured,
+  307 with `pl_core_news_md` instead of 306.
+
+- **The external benchmark measures polanon with its judge**: `benchmarks/run_external.py --judge
+  URL` scores what the anonymized text hides, stage 1 and the judge's findings, as it scores every
+  other configuration. On OpenPII's 1,000 texts never read, polanon masks 4,850 of 5,255 values
+  whole (92.3%) with its judge and 4,968 (94.5%) with the arbiter as well, against 3,764 (71.6%)
+  without, with 309 and 277 spans outside the values against 306; Presidio masks 3,456 (65.8%)
+  with 2,641. On KPWr's 1,557 values it masks 1,495 (96.0%) with the judge, against 1,393 (89.5%)
+  without and Presidio's 1,384 (88.9%).
+- **The mapping in a file encrypted under a password**: `polanon.keyfile.save_mapping(mapping,
+  path, password)` writes the mapping to a file encrypted with AES-256-GCM under a key that
+  Argon2id derives from the password (64 MiB, 3 passes, 4 lanes, as RFC 9106 recommends), with a
+  new salt and nonce in a header the encryption authenticates, and `load_mapping(path, password)`
+  reads it back on any machine. A wrong password raises `WrongPasswordError`; a file that is no key
+  file, is cut short or was changed raises `CorruptKeyFileError`, and one a newer polanon wrote
+  `UnsupportedKeyFileError`, all three a `KeyFileError` and a `ValueError` whose message holds no
+  value. A save replaces an existing file only once the new one is whole. It needs the new extra,
+  `pip install "polanon[keyfile]"` (cryptography 44 or newer); `import polanon` still loads nothing
+  but the standard library, and without the extra both functions say what to install. From the
+  command line, `--save-key PATH` keeps the mapping in such a file instead of printing it, with the
+  password from `POLANON_KEY_PASSWORD` or typed twice at the terminal, never from an argument.
+- **A report of what was replaced, for data-protection records**:
+  `polanon.report.replacement_report(result)`, or `(mapping, masked_text)`, lists each token with
+  its entity type, the original and how many times the masked text holds it, a person's token in
+  another case such as `<OSOBA_1:celownik>` counted with its token. A surname written alone has a
+  row of its own, `<OSOBA_1:nazwisko:celownik>`, a `PERSON`: each token counts toward the token
+  whose value restoring puts back for it. `to_csv()` writes it for a spreadsheet, a value that
+  would run as a formula after an apostrophe, and `to_json()` exactly.
+  `--report PATH` writes it from the command line, as JSON for a name ending in `.json` and as CSV
+  with a byte order mark for Excel otherwise; with `--restore` it counts the tokens of the answer.
+  The report holds the originals: keep it as safe as the mapping.
+- **The gateway answers the browsers its operator names, such as Obsidian's window**:
+  `--cors-origin ORIGIN`, once for each origin, such as `app://obsidian.md`, answers a browser's
+  preflight from that origin without the gateway key, which the call that follows still needs,
+  and names the origin in every answer, streamed or not, an error too. Copilot for Obsidian 4.1.2
+  then streams its answers through the gateway; without it, it reported "Failed to fetch", and its
+  own "Enable CORS" switch, which worked, gave each answer only once it was whole. `*` and `null`
+  are refused. The README has a section on Obsidian, tested with Obsidian 1.15.1 and Copilot
+  4.1.2 in front of OpenRouter, and with AI Providers 1.13.0.
+- **Documents, with `pip install "polanon[docs]"`**: `polanon.docs.extract_text(path)` reads a PDF,
+  DOCX or XLSX file, a CSV, JSON or plain text file, and with `polanon[ocr]` and tesseract's Polish
+  data a scan or a photo, as plain text for a model, cut at `max_chars` (200,000 by default; None
+  keeps it all). An Office file that declares it unpacks past 200 MB, or past 64 MB of XML read
+  whole, is refused unread, a picture of more than 50 million pixels is not given to OCR, and a
+  damaged file raises `UnsupportedFileError` with its `reason` and `filename`, never quoting it. A
+  text file that is not UTF-8 as a whole is decoded line by line, and a CSV file's delimiter is the
+  one its rows agree on, a quoted semicolon inside a field included. The core still needs nothing
+  beyond the standard library.
+- **Masked copies of files, in their own format**: `polanon.docs.mask_file(src, dst, anonymizer)`
+  writes one and returns the `AnonymizationResult` of the file's text. A DOCX file keeps its
+  formatting run by run, a value split across runs going into the first one's formatting, and
+  its headers, footers, footnotes, comments, text boxes, properties, deleted text, field codes and
+  link targets are masked as well; the authors of the file, its changes and comments are cleared.
+  A workbook is masked cell by cell with one mapping, numbers and the text in formulas' quotes
+  included, and so are its comments, headers and links; a pivot table, which keeps a copy of its
+  source rows, is left out, its cells kept as values, and charts drop their copies of the cells.
+  Text and CSV files stay text, a CSV cell by cell; a PDF or a picture is written as `.txt` or
+  `.docx`. Each file is masked as one text, so a value recognised anywhere in it is masked
+  everywhere in it. `mask_files(paths, out_dir, anonymizer)` masks the files of one case with one
+  mapping, masking a file again when a later one taught the mapping a value, and returns the
+  mapping.
+- **The command line masks documents**: `polanon --file umowa.docx` prints the masked text of a
+  PDF, DOCX or XLSX file or a scan; `--out PATH` writes a masked copy instead, and with several
+  `--file`, `--out DIR` writes them all with one mapping. The mapping goes to `--mapping` or
+  `--save-key` as for a text, and `--report` lists what was replaced in all the copies together.
+  A `--mapping`, `--save-key` or `--report` that names a file the command reads or writes already
+  is refused before anything is masked. The exit status is 3 when a file needs the `docs` extra
+  or OCR that is not installed.
+- **An API for browser extensions in the gateway**: `POST /polanon/mask` takes `{"text": ...,
+  "mapping": {...}}` and answers the masked text, the thread's mapping grown by its values and
+  the note about tokens for the model; `POST /polanon/restore` takes a text with tokens and the
+  mapping and answers it restored, a person's name declined into the case the model wrote,
+  `<OSOBA_1:wołacz>`, and a surname's token, `<OSOBA_1:nazwisko:celownik>`, as the surname
+  alone. A mapping is taken with the keys the masking writes, a surname's among them. An
+  extension masks what its user types into a web chat with the first and shows the chat's answer
+  restored with the second, keeping each thread's mapping in its own storage: the gateway keeps
+  nothing, and the full engine masks, the spaCy model and, with `--arbiter`, the arbiter. Every
+  masked text is searched once more for every value of the mapping before it is answered.
+  `--upstream` is now optional: without it the gateway serves this API and `/health` only, and
+  every endpoint of a provider answers `404 no_upstream`. A browser calls it from the origins
+  `--cors-origin` names, `chrome-extension://<id>` or `moz-extension://<uuid>`; other programs on
+  the machine, which CORS does not stop, are kept out by `POLANON_EXTENSION_TOKEN`, sent as a
+  bearer token, which opens this API and nothing else, and which `--token` requires. Without it
+  the API takes the gateway key. `docs/EXTENSION_API.md` is the contract, versioned, with its
+  errors, so a self-hosted server can serve the same endpoints and an extension changes only its
+  URL; the README has a section with the calls an extension makes, and the threat model says what
+  stays the extension's part.
+- **The agent benchmark reads a court's summons**, a ninth call of `benchmarks/agent_corpus.py`:
+  a client's summons read from a file names a district court and its civil department, a bailiff
+  at another court with his case number, a city office's decision with its case reference and a
+  prosecutor's office, around the defendant's name, address and PESEL and the company that sues
+  him, and the model's answer is his pleading in reply, its names declined. The names should go
+  out as written, and the towns in them may be masked or not. `benchmarks/run_agent.py` now counts
+  a token whose value only holds values that may stay readable as hiding nothing, so "Sąd
+  Rejonowy w Wejherowie" made one token does, and so does "Poland" in an English review, which
+  passed for a part of "Ola": the eight calls before give 6 of 316 token uses for nothing instead
+  of 5. With `pl_core_news_md` 2 of 284 marked occurrences reach the model, 6 of 361 token uses
+  hide nothing and 46 of 47 lines come back exact; `institutions="masked"` hides the court, its
+  department, the bailiff and his court, the office and the prosecutor's office behind 9 tokens
+  used 12 times.
+- **The command line and the gateway choose what is masked.** `--institutions` takes
+  `readable`, the default, `readable_with_town` or `masked`, as `Anonymizer(institutions=...)`
+  does, so an operator can keep the names of courts, prosecutors' offices and public authorities
+  masked as before. `--skip TYPE`, given as many times as needed, leaves a type unmasked, named as
+  a type or as its tokens' label in any case, `COORDINATES` or `GPS`: it takes types away from
+  those masked by default, so `DATE` stays off and a custom guard's types stay on, and a name that
+  is no type is refused with the list of those that are, before anything is masked or the gateway
+  starts. In `polanon-gateway` both reach the provider's endpoints, the extension API and every
+  process of `--workers`, and the line it prints when it starts names them: "names of courts and
+  offices readable, their towns masked; COORDINATES left unmasked".
+- **`--key PATH` reads a key file back on the command line.** `polanon --restore --key
+  sprawa.key` restores an answer with the mapping `--save-key` wrote, which only Python could read
+  before, and masking with `--key` starts from that mapping, so the next document of a case keeps
+  the tokens of the first, with `--file` and `--out` too. `--save-key` then saves the grown mapping
+  under the same password, to the same file too, which it replaces only once the new one is whole;
+  masking with `--key` needs it, or `--mapping` for a copy in plain JSON, and is refused without
+  either, since the mapping of a key file is never printed to the terminal or a log. The password
+  comes from `POLANON_KEY_PASSWORD` or is asked for once at the terminal, never as an argument. A
+  wrong password, or a file that is no key file, was cut short or was changed, stops the command
+  with exit status 2 before anything is masked or written, and the message names the file and no
+  value; without the `keyfile` extra the status is 3. `--restore` with both `--key` and `--mapping`
+  is refused, and so is any option but `--save-key` that would write over the key file.
+
+### Changed
+
+- **`entity_type_for_token` reads a token with a case and a surname's token.**
+  `<OSOBA_1:celownik>`, `<OSOBA_1:nazwisko>` and `<OSOBA_1:nazwisko:celownik>` give `PERSON`, as
+  restoring reads them; a word after the colon that names no case still makes the string no
+  token. A mapping holds a surname written alone under such a key, and an application that stored
+  each key with its type got `UNKNOWN` for it, so erasing the person left the surname behind.
+- **A surname written alone is its person, not a second one.** After "Jan Kowalski", a CRM
+  note's "Kowalskiemu" went out as `<OSOBA_2>`, and the model read two people. A surname alone now
+  takes its person's token with `nazwisko` and its case after it, `<OSOBA_1:nazwisko:celownik>`,
+  or `<OSOBA_1:nazwisko>` for the surname as the person's kept form writes it. It goes to a person
+  only where one person of the conversation has that surname in that form, declined as the first
+  name tells: "Nowakowi" is Jan Nowak's, never Anna Nowak's, and a surname two people share, or
+  one the rules cannot decline, keeps a token of its own, as does one that had a token of its own
+  in an earlier turn. Once a second person with the surname joins the conversation, the surname
+  written alone takes a token of its own from then on; the mapping then holds it under both, and
+  `MaskedTurn.counts()` counts it once. A surname written before the person's name in the same
+  text takes the number the person gets. The mapping keeps the surname under that token as the text
+  wrote it, `{"<OSOBA_1:nazwisko:celownik>": "Kowalskiemu"}`, so restoring gives the text back
+  exactly and the surname stays a value of the mapping: it is masked wherever it comes later and
+  found by the last check before sending, as before, so nothing is masked less. A model may write
+  such a token itself, and every restore, streams and the gateway included, gives the surname alone,
+  declined; the token instructions say what it means. Masked text and mappings change shape:
+  `CASED_TOKEN_PATTERN` matches the new token, its word in a new group, `part`, and a key of a
+  mapping may now be such a token, which `TOKEN_PATTERN` does not match. Code that copied the
+  pattern should take the new one. A stable token from a key carries no surname, as it carries no
+  case.
+- **The names of courts, prosecutors' offices and public authorities stay readable**, so a
+  model drafting a letter knows where it goes: "Sąd Rejonowy w Rzeszowie, I Wydział Cywilny"
+  went out as "<FIRMA_1>, <FIRMA_2>" and goes out as "Sąd Rejonowy w <MIEJSCE_1>, I Wydział
+  Cywilny". `polanon.institutions` finds courts of every kind with their departments,
+  prosecutors' offices, a bailiff at a court, tax, city and municipal offices, county offices,
+  the self-government appeal boards, the police and the Zakład Ubezpieczeń Społecznych with its
+  branches, in every grammatical case, in capitals and without Polish letters; every word of
+  such a name but its town comes from a closed list, so a person written after the town ends the
+  name. The pipeline, the judge's findings and the output sweep then leave readable what a guard
+  took for an organisation or a place wholly inside one. A person next to it ("sędzia Jan
+  Nowak", "komornik Anna Kowalska"), every identifier, a company whose name merely holds one
+  ("Urząd Skarbowy Consulting Sp. z o.o."), the denylist and a value the conversation has already
+  masked stay masked, a town masked as where somebody lives included. The town of a court or an
+  office stays masked as a place, since a court sits where the parties live:
+  `Anonymizer(institutions="readable_with_town")` leaves it readable too, and
+  `institutions="masked"` masks the names as before. On OpenPII's 1,000 texts and KPWr's 1,557
+  values polanon masks every value it masked before, with 305 spans outside the values instead of
+  307 ("Urzędzie Miasta", "Ministerstwa Zdrowia"); with the town readable it leaves 3 of KPWr's
+  437 towns in the clear, the towns of a prosecutor's office, a county office and a court that
+  KPWr annotates as towns, which is why that is not the default. The 13 sample documents and the
+  agent's other calls are masked as before; its court's summons, above, is where the names are.
+  `benchmarks/run.py`, `run_external.py` and `run_agent.py` take `--institutions` to measure each
+  choice.
+- **The comparison chart and the terminal demo show polanon three ways next to Presidio**: with
+  `pl_core_news_md`, with the arbiter, and with the arbiter and its judge, all from the run above.
+  The chart had kept older numbers, 71% masked whole and 78% of places, and said 6× fewer false
+  alarms where the run gave 8.6×; every number in it now comes from one measurement, and a share
+  just short of 100% shows as 99.5%.
+
+### Fixed
+
+- **A surname's case that opens a sentence is masked.** With the rules alone, "Wróbla nie było"
+  after "Paweł Wróbel", "Kozła nie było" after "Adam Kozieł" and "Dudzie wysłałem ofertę" after
+  "Ewa Duda" went out in the clear: a case whose stem changes was masked only where a capital
+  tells a name, and at the start of a sentence every word has one, so such a case joined the
+  mapping only once a sentence had held it inside. It is now masked at the start of a sentence or
+  a line as well, after quotes or a dash, in a case a sentence may open with, the genitive, the
+  dative, the accusative and the instrumental, written as the surname declines, Polish letters and
+  all, and it takes the token it takes inside a sentence: `<OSOBA_1:nazwisko:dopełniacz>` where
+  the rules decline the name. The surname is declined from its stem, as inside a sentence, and
+  with the person's first name where the rules read the name for sure, which gives "Stępnia" for
+  "Jan Stępień". A locative needs a preposition and a surname is seldom called out, so "Kocie
+  oczy" stays after "Jan Kot"; so do "Muszę" after "Ewa Mucha", spelled otherwise than "Musze",
+  "Sowie Góry", a place, and "Marka" after "Jan Marek", whose Marek the guard reads as a first
+  name. The cost: a case that is a word too is masked at the start of a sentence while a person
+  of that surname is in the conversation, "Zimą jest zimno" after "Jan Zima" or "Kozła widziałem
+  na łące" after "Adam Kozieł", as "Zima jest zimna" already was, and it comes back as written.
+  On 12,707 documents, KPWr's, OpenPII's Polish rows, europriv, cee and pl-pii-bench, nothing
+  more is masked: no sentence there opens with such a case of a surname the document names. Over
+  the 47,569 sentence openers of KPWr and OpenPII, a man or a woman with one of 140 surnames that
+  are words too in the conversation adds 6 words masked for nothing: "Prawdę" twice, "Wody",
+  "Kawę", "Kiełbasą" and "Marszałka" after "im.". The 13 documents, the agent's calls and the
+  external benchmark give the same numbers, and a turn of 120 notes takes as long as before.
+- **`mask_chunks` without stable tokens masks a person named in a second case.** Without
+  `pseudonyms=`, a person named again in another case is written with that case,
+  `<OSOBA_1:dopełniacz>`, and cutting the passages apart looked for a token without one there, so
+  "Jan Kowalski" in one passage and "Jana Kowalskiego" in the next failed with an `AssertionError`;
+  so did a surname written alone, `<OSOBA_1:nazwisko:celownik>`. Each passage's mapping holds a
+  token with a case under `<OSOBA_1>`, with the form its case is declined from, and a surname
+  under its own token as the passage wrote it, so `Anonymizer.restore(texts[i], mappings[i])`
+  gives the passage back exactly. `index_chunks` and `mask_query` need stable tokens, which carry
+  neither, and were not affected.
+- **A town masked as where somebody lives stays masked in a court's or an office's name in
+  another case.** An address writes its town in the nominative, "84-230 Rumia", the town's office
+  in the genitive, "Urząd Miasta Rumi", and a court in the locative, "Sąd Rejonowy w Wejherowie"
+  for "84-200 Wejherowo". A known value is found only as written, so with
+  `institutions="readable_with_town"` the town went out in the name, and with the rules alone it
+  did by default too, since no rule finds a town there. A town in such a name that is a place
+  masked in the text or the conversation, in its own case or another, is now masked as a place,
+  with a token of its own that restores the case the name wrote: "Urząd Miasta <MIEJSCE_2>". The
+  words of Polish towns' names are declined for it, nouns and adjectives, "Krakowie", "Łodzi",
+  "Kartuzach", "Nowym Sączu", "Białymstoku", and two spellings are one town only where, word for
+  word, they read as forms of one nominative: "Słupcy" is not "Słupsk", nor "Lublińcu" "Lublin",
+  nor "Brzegu Dolnym" "Brzeg", while a district after a hyphen, "Łodzi-Śródmieścia", is its
+  town's. `institutions="masked"` reads no names and is unchanged. On OpenPII's 1,000 texts,
+  KPWr's 1,557 values and the 13 documents every number stays the same in every mode, with the
+  model and without it. Among the agent's calls only the court's summons changes, whose city
+  office is in the defendant's own town: with `"readable_with_town"` its "Rumi" is masked now,
+  281 tokens and 354 token uses instead of 280 and 352, of which 6 still hide nothing, and with
+  the rules alone, by default too, 249 and 318 instead of 248 and 316, none for nothing. As many
+  marked occurrences reach the model as before, 2 of 284 with `pl_core_news_md` and 28 without.
+
+## [0.4.8] - 2026-12-14
+
+A release that changes no masking: polanon now has a Polish stage-2 judge of its own, a model on
+Hugging Face that runs offline, and the README shows how to use it. The stable tokens and the
+benchmarks are those of 0.4.7.
+
+### Added
+
+- **polanon's own judge, a Polish model that runs offline**:
+  [polanon-judge-1.5B](https://huggingface.co/Boromat/polanon-judge-1.5B-GGUF) on Hugging Face,
+  and the benchmarks that made it, `benchmarks/judge_*.py`. `judge_data.py` masks OpenPII's Polish
+  rows, KPWr and pl-pii-bench with `default_guards()` and records every annotated value left in the
+  clear, and `judge_eval.py` scores a stage-2 judge on those texts through `RemoteJudge` or
+  `OllamaJudge`. `judge_train.py` teaches Bielik-1.5B-v3.0-Instruct (SpeakLeash, Apache-2.0) with
+  LoRA to answer polanon's own judge prompt, and `judge_synth.py` writes invented documents full of
+  numbers that identify no one for it to learn from. As Q4_K_M in llama.cpp, 973 MB, it names 90%
+  of the leaks in the test part with 1.9 false alarms per 100 texts; Bielik as it is names 9 to
+  12%. Served with `llama-server -hf Boromat/polanon-judge-1.5B-GGUF:Q4_K_M --no-jinja`, it works
+  with `RemoteJudge` unchanged, in under 2 GB of memory on six CPU cores. `judge_tagger.py` tries a
+  token-classification head instead. The benchmark notes have the numbers and the commands.
+
+### Changed
+
+- **The README's judge is polanon's own.** Its second opinion is now polanon-judge-1.5B, served by
+  llama.cpp on your own machine and reached through `RemoteJudge`, in place of qwen2.5:1.5b in
+  Ollama; `OllamaJudge` is unchanged. The threat model places a judge by where it runs: on your
+  own machine it is trusted, on someone else's server it is a testing aid.
+- **AInonim is listed under "Used by"**: an independent Chrome extension by Dariusz Koryto that
+  runs polanon's rule-based guards in the browser, through Pyodide, before a chat or a form sends
+  the text.
+
+## [0.4.7] - 2026-12-07
+
+A patch release for applications that mask with `MaskedTurn(plain_input=True)`, as PolCRM and
+PolSales do: a name written after a token's colon went out in the clear there. Only text that
+holds a token-shaped word in square brackets, `[OSOBA_4:Kubiak]`, reads differently; the stable
+tokens and the benchmarks are those of 0.4.6.
+
+### Security
+
+- **With `plain_input=True`, a name after a token's colon went out in the clear.** 0.4.6 taught
+  the guards to read `<OSOBA_4:Kubiak>` as a token and a surname, but a turn with `plain_input`
+  writes token-shaped text in square brackets before the guards read it, `[OSOBA_4:Kubiak]`, and
+  that form they still read as one word, so the surname reached the model on every request. They
+  read it the same way now: `[OSOBA_4:<OSOBA_1>]`, restored as `[OSOBA_4:Kubiak]`. A case after
+  the colon, `[OSOBA_4:celownik]`, stays as written. Of the 45 made-up sentences 0.4.6 measured
+  with a name after a token's colon, 0 were masked through a `plain_input` turn and 39 are now (24
+  of the 27 Polish, 15 of the 18 English), with the arbiter and without it; the default turn masks
+  40 as in 0.4.6. A value the turn already knew was masked there before too. PolCRM and PolSales
+  mask this way.
+
+## [0.4.6] - 2026-12-02
+
+A patch release that fixes the arbiter: 0.4.5 could leave in the clear a person or a place that the
+spaCy guard masks. Upgrade if you use `arbiter=True` or the gateway's `--arbiter`; both are off by
+default. The guards also read a word after a token's colon that names no case. Without the arbiter
+the stable tokens and the benchmarks are otherwise those of 0.4.5; with it, a name the two models
+read as different types may have another stable token than in 0.4.5.
+
+### Security
+
+- **With the arbiter, a name the spaCy guard masks could go out in the clear.** 0.4.5 said that a
+  person or a place the spaCy guard masks stays masked with `arbiter=True`. It did not. FastPDN's
+  "Wojnar razem" took in the spaCy model's "Wojnar", only the longer value was remembered, and the
+  name on an English line or in the conversation's next message went out; and a person FastPDN
+  read as a place was masked as one, or not at all with only people enabled. On the 1,000 texts of
+  OpenPII's test part and KPWr's 4,323 test sentences, of what the spaCy guard masks as a person
+  or a place and is named once more, where only the mapping protects it, 343 of 4,358 went out
+  (OpenPII 229 of 1,623, KPWr 114 of 2,735); in the text itself 2 of 3,946, and with only people
+  or only places enabled 88 of 2,191 and 43 of 1,936. Now none does, nor any of 8,031 in the worst
+  order of messages, with what only the arbiter finds in the mapping already, nor of 8,027 with
+  stable tokens. These keep one spelling of a person, and the arbiter now adds a person without the
+  title in front: "Pani Lindqvist" took the place of "Lindqvist". Without `arbiter=True` nothing
+  changes.
+
+### Changed
+
+- **What the arbiter only adds never takes the type or the place of another detection**, and a
+  name that such a span takes in stays a known value and joins the mapping, so its token may
+  not stand in the masked text. Spans it adds have the source `arbiter_added`. It masks 4,031
+  values whole on OpenPII's test part instead of 4,036 and 1,502 on KPWr's instead of 1,503, with
+  as many spans outside the values: over those 5,323 texts 6 letters fewer are masked than in
+  0.4.5, the "i", "Do" and "al." before a street's name and a Tibetan sign. The 13 documents and the
+  agent's calls give the same numbers.
+
+### Fixed
+
+- **A word written after a token's colon is read as text by the guards too.** After the colon of a
+  token a model writes the case its sentence needs, `<OSOBA_1:celownik>`, and the token is masked
+  text. Any other word there is text, as the pipeline already read it, but the guards did not:
+  glued to `OSOBA_4:`, the Polish model found no surname in `<OSOBA_4:Kubiak>`, or found one it
+  read as an identifier, and the surname went out in the clear. The guards now read the colon
+  before such a word as a space, so a name they find there is masked, as `<OSOBA_4:<OSOBA_5>>`,
+  and comes back on restore; a case after the colon stays part of the token. What they do not
+  find still goes out: of 45 made-up sentences with a name after a token's colon, 0 were masked
+  before and 40 are now, 24 of the 27 Polish ones and 16 of the 18 English ones, with the arbiter
+  and without it. The arbiter also trims the `>` that FastPDN read onto the end of a name.
+
 ## [0.4.5] - 2026-11-28
 
 A patch release with an option and a speed-up. The arbiter, off by default, reads Polish lines

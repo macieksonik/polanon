@@ -15,12 +15,16 @@ tokens reach the provider, and puts the originals back into the answer, also whi
 |---|---|---|
 | Your process | the original text, the mapping, restored answers | yes |
 | The mapping, wherever you keep it | token to original value | yes, and as sensitive as the documents |
+| A replacement report from `polanon.report` | every token with the original it replaced | yes, and as sensitive as the mapping |
+| A key file from `polanon.keyfile` | the mapping, encrypted under a password | as safe as its password: whoever has the file can guess passwords offline |
 | The LLM provider | masked text only | **no**, this is the boundary the library exists for |
-| A stage-2 judge on Ollama | masked text, on your own machine | yes |
-| `RemoteJudge` | masked text, sent to an API | **no**, a testing aid only |
+| A stage-2 judge on your own machine: polanon's own in llama.cpp, or a model in Ollama | masked text, on your own machine | yes |
+| A judge on someone else's server, through `RemoteJudge` | masked text, sent to their API | **no**, a testing aid only |
 | The key of `Pseudonyms` | what turns a guessed value into its stable token | yes, and as sensitive as the mapping |
 | A search index with stable tokens | masked passages and their embeddings | **no** more than the provider: it is masked text |
 | `polanon-gateway` | the calls of the tools that use it, in the clear, and their keys | yes: it runs on the operator's machine, and the operator answers for it |
+| A browser extension's storage | the mapping of each chat thread it masks, and its token for the gateway | yes, and as sensitive as the mapping: it is where the mapping lives |
+| A web chat: its servers and its page | the masked messages; the page also holds what is typed into it and what an extension writes into it | **no**, as the provider |
 
 ## What is protected
 
@@ -66,8 +70,10 @@ tokens reach the provider, and puts the originals back into the answer, also whi
   lowercase, and a town in capitals it does not know. A miss
   is a detection gap, not a bypass, but the value still reaches the provider. The stage-2 judge
   exists to narrow this gap, not to close it, and so does the arbiter (`arbiter=True`), which
-  reads Polish lines with FastPDN too and finds many of the names the spaCy model misses; it never
-  masks less than the spaCy guard, but it misses names too.
+  reads Polish lines with FastPDN too and finds many of the names the spaCy model misses. It is made
+  to mask no fewer people and places than the spaCy guard, which was measured and not proved. It
+  may drop a company that guard masks, and it misses names too. In 0.4.5 it could leave a person or a place in the clear that the spaCy
+  guard masks: use 0.4.6 or later with `arbiter=True`.
 - **A one-word name later written in lowercase.** A capitalised one-word name is not matched in all
   lowercase, because many Polish surnames are also ordinary words (Zima, Kot, Wilk): "kowalska
   dzwoniła" after "Pani Kowalska" goes out unless a detector recognises it on its own. Once one
@@ -92,7 +98,7 @@ tokens reach the provider, and puts the originals back into the answer, also whi
   of manuals and code. A person in lowercase still is. A word in inline code and a span that
   opens with an English small word are dropped too. `mode="paranoid"` turns all of this off and
   masks every span the model finds with a letter in it: on the calls of an AI agent in
-  `benchmarks/`, only what no guard finds leaks, 1 of 250 marked occurrences against 2, and more
+  `benchmarks/`, only what no guard finds leaks, 1 of 284 marked occurrences against 2, and more
   than half of the token uses hide an ordinary word, against 2%. Nothing finds a name written in
   Cyrillic.
 - **Identification by context.** "The finance director of the only steelworks in Stalowa Wola" names
@@ -101,14 +107,32 @@ tokens reach the provider, and puts the originals back into the answer, also whi
 - **Polish inflection of tokens.** A model may write `<OSOBA_1>a`. Restoration matches tokens
   exactly, so the suffix survives and the sentence reads oddly. It does not leak anything.
 - **The mapping.** It is the key that undoes the masking. The library keeps it in memory and hands it
-  to you; storing it encrypted, expiring it and keeping it out of logs is your application's job.
+  to you; `polanon.keyfile` saves it to a file encrypted under a password when asked, and that file
+  is as safe as the password. Where the mapping is kept, when it expires and keeping it out of logs
+  is your application's job, and so is a replacement report made from it, which holds the originals
+  in the clear.
 - **What you send yourself.** The library masks the text you pass it. A system prompt, a file name,
   tool arguments or metadata built from unmasked data are outside it. Before a call,
   `mask_known_values(payload, mapping) == payload` confirms that no value the mapping holds is left
   where the library would mask it.
+- **What a document keeps beside its text.** `polanon.docs.mask_file` masks every text a DOCX or
+  XLSX file keeps, also what Word and Excel do not show, but not the pictures in it: a photographed
+  ID card stays a photograph, and so does an embedded object. The names of sheets, which formulas
+  refer to, and the names of files stay as they are. A masked workbook leaves its pivot tables out,
+  since they keep a copy of their source rows. A scan is masked as well as OCR reads it: a PESEL
+  it misreads fails its checksum and goes out as read.
 - **An allowlist that is too generous.** A name on the allowlist reaches the provider whenever a
   model or the judge takes it for a name. The list cannot release an identifier, an e-mail address,
   a denylisted word or a value that already has a token; a client's name added to it is sent.
+- **The names of courts and offices.** They go out as written, departments included, and a
+  department of a small court or an office of a few clerks narrows down who handled a case. The
+  town in such a name stays masked unless `institutions="readable_with_town"`, since a court
+  sits where its parties live; `institutions="masked"` masks the names as any organisation. With
+  the town readable, a place the text or the conversation masks elsewhere stays masked in such a
+  name in whichever case either writes it, as far as the rules decline Polish towns: a town named
+  only in such names goes out, and so does one known by fewer words than the name writes
+  ("Gorzów" for "Gorzowie Wielkopolskim") or written in a form the rules do not give, such as the
+  genitive "Tychów".
 - **The provider's side.** Masked text and its context are still processed and probably logged by
   the provider, and message sizes and timing are visible to it.
 - **The law.** Masking is pseudonymisation, not anonymisation in the GDPR sense: whoever holds the
@@ -222,7 +246,12 @@ calls, the keys or the logs. What it protects:
   between calls to restore it with. Encrypted reasoning and compaction pass unread; the provider
   sealed them from masked text, so they hold tokens, not values.
 - **Who can use it.** It listens on `127.0.0.1`. On any other address it refuses to start without
-  `POLANON_GATEWAY_KEY`, which every client must then send, compared in constant time.
+  `POLANON_GATEWAY_KEY`, which every client must then send, compared in constant time. A web page
+  open in the operator's browser reaches `127.0.0.1` too, so a call that names a page's origin is
+  refused before it is read, unless `--cors-origin` names that origin: a page cannot spend the key
+  the gateway holds for its provider, not even with a call a browser sends without a preflight.
+  The provider's own CORS headers are dropped, so a provider's `*` lets no page read an answer,
+  and the browser's `Origin` and `Referer` do not go on to the provider.
 - **What it keeps.** Nothing on disk: each call is masked and restored with a mapping that lives as
   long as the call. The log holds the path, the status, the time and counts of masked types.
   With `return_pii_map` on the request, and only when the operator started the gateway with
@@ -251,6 +280,9 @@ What it does not protect, and is the operator's part:
   history and out of files others can read.
 - **Encryption on the network.** The gateway speaks plain HTTP. Beyond `127.0.0.1`, put it behind
   TLS, or keep it on a network the operator trusts.
+- **Every page of an origin it names.** `--cors-origin app://obsidian.md` lets every plugin in
+  Obsidian call the gateway, not only the one the operator set up, and with the provider's key
+  the gateway holds when it holds one. Name only origins whose code may use that key.
 - **Names the operator leaves readable.** A name given with `--allow` or `--allow-file` goes to
   the provider as it is, wherever it stands, a person's too: the assistant's own name or the
   company it speaks for are meant for the model, and so is whatever the operator lists there.
@@ -265,6 +297,56 @@ What it does not protect, and is the operator's part:
 - **What the provider learns anyway.** The structure of the conversation, its length and timing,
   the shape of the tools (their names, types and parameter names), and whatever the tokens' context
   gives away.
+
+## The extension API
+
+`POST /polanon/mask` and `POST /polanon/restore`, the [extension API](EXTENSION_API.md), let a
+browser extension mask what its user types into a web chat and restore the chat's answers on the
+user's screen. The gateway keeps nothing between the calls: **the mapping lives in the
+extension's storage**, one for each thread, and travels with every call. What the gateway
+protects:
+
+- **What it answers.** The masked text is searched once more for every value of the thread's
+  mapping, as a provider's call is, and not answered while one is still there. The log names the
+  path, the status, the time and how many values of each type were masked; never a text, a
+  mapping or the token.
+- **Who can call it.** It listens on `127.0.0.1`. A call that names a web page's origin, the
+  chat's own page among them, is refused unless `--cors-origin` names that origin, so no page can
+  use it. Other programs on the machine send no origin, and the token keeps them out:
+  `POLANON_EXTENSION_TOKEN`, which `--token` requires, sent as a bearer token and compared in
+  constant time. It opens the extension API and nothing else, and the gateway key does not open
+  that API in its place. With neither the token nor the gateway key, any program that reaches
+  the port can mask and restore.
+- **Nothing to send through.** Started without `--upstream`, the gateway reaches no provider: a
+  call it gets cannot go anywhere.
+
+What it does not protect, and is the extension's part or the user's:
+
+- **The mapping in the extension's storage.** It undoes the masking of the whole thread.
+  `storage.local` is a file in the browser's profile, not encrypted, so whatever reads the
+  profile reads it: a program running as the user, a backup. Keep it out of `storage.sync`, which
+  the browser copies to its maker's servers, and out of anything the chat's page can read, and
+  delete it with the thread. The token kept next to it keeps out the programs of other users,
+  not one that runs as the user.
+- **What the chat's page sees.** A page reads its own input box as the user types, and some save
+  drafts before a message is sent: text typed there is in the page before the extension masks
+  it. An extension that takes the message in a box of its own, its popup or side panel, and puts
+  only the masked text into the chat keeps it from the page. A restored answer written into the
+  chat's page is there for the page's scripts to read, too; one shown in the extension's own
+  panel is not.
+- **A thread masked out of order, or with its mapping lost.** Masked from an empty mapping, a
+  thread's next message gives its tokens to other values, and two messages masked at once from
+  one mapping can give two values one token: the model then mixes the people up, and restoring
+  shows the wrong names. Mask a thread's messages one at a time, and start a new thread when its
+  mapping is gone.
+- **Attachments.** The API masks text. A file or an image attached in the chat reaches it as it
+  is.
+- **Stable tokens.** With `POLANON_KEY` a value has the same token in every thread, so the chat
+  can tell which threads are about one person, and whoever can call `/polanon/mask` learns the
+  token of any value they guess. Leave the key unset for an extension unless that linking is the
+  point, and keep the token.
+- **The web chat itself.** It gets masked messages, the note about tokens, and whatever the
+  tokens' context gives away, as a provider does.
 
 ## Residual risk to accept consciously
 

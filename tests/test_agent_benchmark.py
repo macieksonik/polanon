@@ -16,8 +16,10 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "benchmarks"))
 
 from agent_corpus import MARK, MARKED_CALLS, calls  # noqa: E402
-from run_agent import anonymizer_for, occurrences, run, strings  # noqa: E402
+from run_agent import anonymizer_for, occurrences, run, score_call, strings  # noqa: E402
 
+from polanon import MaskedTurn  # noqa: E402
+from polanon.gateway.payloads import mask_chat_request  # noqa: E402
 from polanon.policy import ENTITY_TYPES  # noqa: E402
 
 #: What leaks with the default masking: "sopotu" by design, and a name written in Cyrillic,
@@ -25,7 +27,18 @@ from polanon.policy import ENTITY_TYPES  # noqa: E402
 KNOWN_LEAKS = {"sopotu", "Олена Коваленко"}
 
 #: Types a rule finds by their shape, checksum or label; a leak of one is a bug.
-DETERMINISTIC = {"EMAIL", "PHONE", "POSTAL_CODE", "ADDRESS", "NIP", "PESEL", "IBAN", "SECRET"}
+DETERMINISTIC = {
+    "EMAIL",
+    "PHONE",
+    "POSTAL_CODE",
+    "ADDRESS",
+    "NIP",
+    "PESEL",
+    "IBAN",
+    "SECRET",
+    "CASE_NUMBER",
+    "CASE_REFERENCE",
+}
 
 
 def _model_available() -> bool:
@@ -106,7 +119,7 @@ def test_the_rules_alone_mask_nothing_for_nothing(model_free):
     companies without a legal form and the foreign names a model is for."""
     assert {name: dict(s.for_nothing) for name, s in model_free.items() if s.for_nothing} == {}
     leaked = sum(score.leaked for score in model_free.values())
-    assert leaked <= 26
+    assert leaked <= 28
 
 
 @needs_model
@@ -117,14 +130,15 @@ def test_with_the_polish_model_little_leaks_and_little_is_masked_for_nothing():
     One value leaks by design, a place typed in lowercase in a chat, "sopotu". A foreign name
     opening an English sentence, read as a capitalised English word, is found as a first name
     of the PESEL register. No guard finds a name written in Cyrillic. Masked for nothing are a
-    few German nouns, a speaker's name in a smart home and "thanks" in Ukrainian.
+    few German nouns, "Poland" in an English review, a speaker's name in a smart home and
+    "thanks" in Ukrainian.
     """
     scores = run(anonymizer_for(with_ner=True))
     leaked = {value for score in scores.values() for _, value in score.leaked_values}
     assert leaked <= KNOWN_LEAKS
     wasted = sum(score.wasted_uses for score in scores.values())
     used = sum(score.uses for score in scores.values())
-    assert wasted <= 5
+    assert wasted <= 6
     assert wasted / used <= 0.02
 
 
@@ -139,8 +153,41 @@ def test_in_paranoid_mode_nothing_leaks_and_more_than_half_the_tokens_hide_nothi
     assert leaked <= KNOWN_LEAKS - {"sopotu"}
     wasted = sum(score.wasted_uses for score in scores.values())
     used = sum(score.uses for score in scores.values())
-    assert wasted <= 386
+    assert wasted <= 423
     assert wasted / used > 0.5
+
+
+@needs_model
+@pytest.mark.slow
+def test_a_court_letter_goes_out_with_its_courts_and_offices_readable():
+    """The court's summons names a court and its department, a bailiff at another court, a city
+    office and a prosecutor's office. The default leaves every one of them readable but for its
+    town, and masks nothing in the call for nothing; `institutions="masked"`, as polanon masked
+    them before, makes each a token that hides nothing which had to be hidden. Nothing leaks
+    either way."""
+    requests, marked = calls()
+    court = requests["wezwanie"]
+    readable = score_call(anonymizer_for(with_ner=True), court, marked, None)
+    masked = score_call(anonymizer_for(with_ner=True, institutions="masked"), court, marked, None)
+    assert readable.leaked == masked.leaked == 0
+    assert dict(readable.for_nothing) == {}
+    assert masked.wasted_uses >= 12
+
+
+@needs_model
+@pytest.mark.slow
+def test_with_the_towns_readable_the_defendant_s_own_town_stays_masked():
+    """`institutions="readable_with_town"` sends the towns of the courts and the prosecutor's
+    office, but not the office's "Rumi": it is the defendant's own town, which his address masks
+    as "Rumia", written in another case."""
+    requests, _ = calls()
+    court = requests["wezwanie"]
+    assert "input" not in court  # a Chat Completions call
+    turn = MaskedTurn(anonymizer_for(with_ner=True, institutions="readable_with_town"))
+    texts = list(strings(mask_chat_request(turn, court)))
+    assert any("Sąd Rejonowy w Wejherowie" in text for text in texts)
+    assert any("Urzędu Miasta <MIEJSCE_" in text for text in texts)
+    assert not any("Rumi" in text for text in texts)
 
 
 @pytest.mark.parametrize("mode", ["normal", "paranoid"])

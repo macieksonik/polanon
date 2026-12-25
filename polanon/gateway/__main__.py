@@ -2,15 +2,23 @@
 
     polanon-gateway --upstream https://api.openai.com/v1
     polanon-gateway --upstream http://localhost:11434/v1 --port 8788       # a local Ollama
+    polanon-gateway --upstream https://openrouter.ai/api/v1 --cors-origin app://obsidian.md
+    polanon-gateway --cors-origin chrome-extension://<id> --token          # for an extension
 
-The tool that talks to the model then points its base URL at ``http://127.0.0.1:8787/v1``. The
+The tool that talks to the model then points its base URL at ``http://127.0.0.1:8787/v1``. A
+browser extension calls ``/polanon/mask`` and ``/polanon/restore``, the extension API, which the
+gateway serves with an upstream or without one; without one it sends nothing anywhere. The
 gateway listens on this machine only unless told otherwise, and then only with a key every client
-must send. ``--workers N`` masks N calls at once, in processes of their own. Keys come from the
-environment, never from the command line, where other users of the machine could read them:
+must send. A browser, or an app built on one such as Obsidian, may call it only from the origins
+``--cors-origin`` names. ``--workers N`` masks N calls at once, in processes of their own.
+``--institutions`` says what the names of courts and public offices become, readable by default,
+and ``--skip TYPE`` leaves a type of value unmasked. Keys come from the environment, never from
+the command line, where other users of the machine could read them:
 
-    POLANON_UPSTREAM_KEY   the provider's key, sent in place of the client's own
-    POLANON_GATEWAY_KEY    the key clients must send; required to listen beyond this machine
-    POLANON_KEY            64 hexadecimal characters: stable tokens, the same in every call
+    POLANON_UPSTREAM_KEY      the provider's key, sent in place of the client's own
+    POLANON_GATEWAY_KEY       the key clients must send; required to listen beyond this machine
+    POLANON_EXTENSION_TOKEN   the token the extension API takes; --token refuses to start without
+    POLANON_KEY               64 hexadecimal characters: stable tokens, the same in every call
 """
 
 from __future__ import annotations
@@ -26,6 +34,8 @@ from typing import Any, Literal
 
 from polanon.gateway._build import anonymizer as _anonymizer
 from polanon.gateway._build import worker_anonymizer
+from polanon.institutions import INSTITUTION_MODES
+from polanon.policy import ENTITY_TYPES, entity_type_named
 
 #: Exit status for a setting the gateway refuses to start with.
 BAD_SETTING = 2
@@ -60,10 +70,24 @@ def main(
         print(_INSTALL_HINT, file=sys.stderr)
         return BAD_SETTING
     gateway_key = env.get("POLANON_GATEWAY_KEY") or None
-    if not _loopback(args.host) and gateway_key is None:
+    extension_token = env.get("POLANON_EXTENSION_TOKEN") or None
+    if args.token and extension_token is None:
         print(
-            f"refusing to listen on {args.host} without a key: anyone who reaches it could send "
-            "through it. Set POLANON_GATEWAY_KEY, or keep the default --host 127.0.0.1.",
+            "--token takes the token from POLANON_EXTENSION_TOKEN, which is not set: set it, "
+            'such as to the output of python -c "import secrets; print(secrets.token_urlsafe(32))"'
+            ", and give the extension the same token",
+            file=sys.stderr,
+        )
+        return BAD_SETTING
+    # Without an upstream nothing can be sent through the gateway: the extension token alone then
+    # keeps its one API from whoever reaches it.
+    locked = gateway_key is not None or (args.upstream is None and extension_token is not None)
+    if not _loopback(args.host) and not locked:
+        what = "send through it" if args.upstream else "mask and restore with it"
+        keys = "POLANON_GATEWAY_KEY" if args.upstream else "POLANON_EXTENSION_TOKEN"
+        print(
+            f"refusing to listen on {args.host} without a key: anyone who reaches it could {what}. "
+            f"Set {keys}, or keep the default --host 127.0.0.1.",
             file=sys.stderr,
         )
         return BAD_SETTING
@@ -89,6 +113,8 @@ def main(
             pii_map=args.pii_map,
             skip_system=args.skip_system,
             workers=args.workers,
+            cors_origins=tuple(args.cors_origin),
+            extension_token=extension_token,
         )
         app = Gateway(anonymizer, config, build=functools.partial(worker_anonymizer, args))
     except ValueError as exc:
@@ -104,13 +130,15 @@ def _parser() -> argparse.ArgumentParser:
         prog="polanon-gateway",
         description=(
             "Mask calls to an OpenAI-compatible API or to Anthropic's Messages API on this "
-            "machine, restore the answers."
+            "machine, restore the answers; mask and restore for a browser extension."
         ),
     )
     parser.add_argument(
         "--upstream",
-        required=True,
-        help="the provider's API root, such as https://api.openai.com/v1",
+        default=None,
+        help="the provider's API root, such as https://api.openai.com/v1; without it the gateway "
+        "serves only the extension API, /polanon/mask and /polanon/restore, and sends nothing "
+        "anywhere",
     )
     parser.add_argument(
         "--host", default="127.0.0.1", help="address to listen on (default: 127.0.0.1)"
@@ -159,10 +187,46 @@ def _parser() -> argparse.ArgumentParser:
         help="a file of names to leave readable, one per line; a line starting with # is skipped",
     )
     parser.add_argument(
+        "--institutions",
+        choices=INSTITUTION_MODES,
+        default="readable",
+        help="what the names of courts, prosecutors' offices and public authorities become: "
+        "readable but for their town, which stays masked as a place (the default), readable "
+        "with their town too, or masked as any organisation",
+    )
+    parser.add_argument(
+        "--skip",
+        action="append",
+        default=[],
+        type=_entity_type,
+        metavar="TYPE",
+        help="a type of value to leave unmasked, named as a type or as its tokens' label in any "
+        "case, such as COORDINATES or GPS; may be given many times, and every other type is "
+        "masked",
+    )
+    parser.add_argument(
         "--instructions",
         choices=("pl", "en", "none"),
         default="pl",
         help="language of the note telling the model what the tokens are, or none",
+    )
+    parser.add_argument(
+        "--cors-origin",
+        action="append",
+        default=[],
+        metavar="ORIGIN",
+        help="an origin a browser may call the gateway from, such as app://obsidian.md for "
+        "Obsidian's plugins or chrome-extension://<id> for an extension: its preflight is "
+        "answered and the answers name it; may be given many times, never as *. A call from any "
+        "other web page is refused",
+    )
+    parser.add_argument(
+        "--token",
+        action="store_true",
+        help="the extension API takes the token in POLANON_EXTENSION_TOKEN, which the extension "
+        "sends as a bearer token, and nothing else opens it: other programs on this machine send "
+        "no origin, so CORS does not keep them out. Without the variable the gateway does not "
+        "start; the variable alone turns the token on too",
     )
     parser.add_argument(
         "--pii-map",
@@ -224,8 +288,49 @@ def _unsupported(args: argparse.Namespace) -> Literal["refuse", "drop", "pass"]:
     return "pass" if args.pass_unsupported else "refuse"
 
 
+def _entity_type(name: str) -> str:
+    """The entity type --skip names, or the reason it names none, as argparse reports it."""
+    try:
+        return entity_type_named(name)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+#: What the banner says the names of courts, prosecutors' offices and public authorities become.
+_INSTITUTIONS = {
+    "readable": "names of courts and offices readable, their towns masked",
+    "readable_with_town": "names of courts and offices readable, their towns too",
+    "masked": "names of courts and offices masked",
+}
+
+
+def _what_is_masked(args: argparse.Namespace) -> str:
+    """What the banner says of the names of institutions, and of the types --skip leaves out."""
+    said = _INSTITUTIONS[args.institutions]
+    skipped = [entity for entity in ENTITY_TYPES if entity in args.skip]
+    if skipped:
+        listed = skipped[0] if len(skipped) == 1 else f"{', '.join(skipped[:-1])} and {skipped[-1]}"
+        said += f"; {listed} left unmasked"
+    return said
+
+
 def _banner(args: argparse.Namespace, config: Any, detection: str) -> str:
     """One line on what the gateway does, with no key in it."""
+    workers = f" in {config.workers} processes" if config.workers > 1 else ""
+    masking = f"masking{workers} with {detection}; {_what_is_masked(args)}"
+    origins = ", ".join(config.cors_origins)
+    cors = f"; browsers may call it from {origins}" if origins else ""
+    if config.upstream is None:
+        if config.extension_token:
+            access = "the extension sends its token"
+        elif config.gateway_key:
+            access = "the extension sends the gateway key"
+        else:
+            access = "no token: any program on this machine may call it"
+        return (
+            f"polanon gateway on http://{args.host}:{args.port} for extensions, without a "
+            f"provider: /polanon/mask and /polanon/restore; {masking}; {access}{cors}"
+        )
     if config.gateway_key:
         keys = "clients send the gateway key"
     elif config.upstream_key:
@@ -234,11 +339,11 @@ def _banner(args: argparse.Namespace, config: Any, detection: str) -> str:
         keys = "the client's key is passed on"
     unmasked = "; images and files go to the provider unmasked" if args.pass_unsupported else ""
     mapping = "; clients may ask for each call's mapping" if config.pii_map else ""
-    workers = f" in {config.workers} processes" if config.workers > 1 else ""
     skip = "; system prompts and tools are not masked" if args.skip_system else ""
+    extension = "; extensions send their token" if config.extension_token else ""
     return (
         f"polanon gateway on http://{args.host}:{args.port}/v1 -> {args.upstream}; "
-        f"masking{workers} with {detection}; {keys}{unmasked}{mapping}{skip}"
+        f"{masking}; {keys}{unmasked}{mapping}{skip}{extension}{cors}"
     )
 
 
